@@ -1435,27 +1435,26 @@
     }
 
     async function downloadFile(url, name) {
-      let href = url;
-      let revoke = false;
-      if (!url.startsWith("blob:")) {
-        // Cross-site links ignore the download attribute, so fetch the file first.
-        try {
-          href = URL.createObjectURL(await (await fetch(url)).blob());
-          revoke = true;
-        } catch {
-          openInNewTab(url);
-          return;
-        }
-      }
-      const a = document.createElement("a");
-      a.href = href;
-      a.download = name || "download";
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      if (revoke) setTimeout(() => URL.revokeObjectURL(href), 10000);
-    }
+  if (!url) return;
 
+  if (url.startsWith("blob:")) {
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name || "download";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    return;
+  }
+
+  // Direct navigation honors Content-Disposition: attachment from the SAS URL
+  const a = document.createElement("a");
+  a.href = url;
+  a.rel = "noopener";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
     // Image preview: click a picture to see it big, then open or download from there
     let lightboxFile = null;
     function openLightbox(url, name) {
@@ -1480,54 +1479,35 @@
     }
 
     function renderAttachment(msg) {
-      const wrap = el("div", "attachment");
-      const name = msg.fileName || "Attachment";
-      const isImage = (msg.fileType || "").startsWith("image/")
-        || /\.(png|jpe?g|gif|webp|bmp|svg|avif)$/i.test(msg.fileName || "");
+  const wrap = el("div", "attachment");
+  const name = msg.fileName || "Attachment";
+  const isImage = (msg.fileType || "").startsWith("image/")
+    || /\.(png|jpe?g|gif|webp|bmp|svg|avif)$/i.test(msg.fileName || "");
 
-      const build = (url, loading) => {
-        wrap.replaceChildren();
-        if (url && isImage) {
-          const thumb = el("button", "thumb");
-          thumb.type = "button";
-          thumb.setAttribute("aria-label", `Preview ${name}`);
-          const img = el("img");
-          img.src = url;
-          img.alt = name;
-          img.addEventListener("load", () => {
-            const list = $("message-list");
-            list.scrollTop = list.scrollHeight;
-          });
-          thumb.appendChild(img);
-          thumb.addEventListener("click", () => openLightbox(url, name));
-          wrap.appendChild(thumb);
-          return;
-        }
-        const card = el("div", "file-card");
-        const text = el("div", "file-text");
-        text.appendChild(el("span", "file-name", name));
-        const note = loading ? "Loading…" : url ? formatSize(msg.fileSize) : "File isn't available on this device";
-        if (note) text.appendChild(el("span", "file-note", note));
-        card.append(svgIcon(ICON.file, 26), text);
-        wrap.appendChild(card);
-        if (url) {
-          const actions = el("div", "attach-actions");
-          actions.append(
-            actionButton("Open in new tab", () => openInNewTab(url)),
-            actionButton("Download", () => downloadFile(url, name)),
-          );
-          wrap.appendChild(actions);
-        }
-      };
+  const viewUrl = safeUrl(msg.fileUrl);
+  const dlUrl = safeUrl(msg.downloadUrl || msg.fileUrl);
 
-      if (msg.fileId) {
-        build(null, true);
-        localFileUrl(msg.fileId).then((url) => build(url)).catch(() => build(""));
-      } else {
-        build(safeUrl(msg.fileUrl));
-      }
-      return wrap;
+  const build = (url, loading) => {
+    // ...
+    if (url) {
+      const actions = el("div", "attach-actions");
+      actions.append(
+        actionButton("Open in new tab", () => openInNewTab(url)),
+        actionButton("Download", () => downloadFile(dlUrl || url, name)),
+      );
+      wrap.appendChild(actions);
     }
+  };
+
+  if (msg.fileId) {
+    build(null, true);
+    localFileUrl(msg.fileId).then((url) => build(url)).catch(() => build(""));
+  } else {
+    build(viewUrl, false);
+  }
+  return wrap;
+}
+      
 
     function renderMeetingCard(msg) {
       const ev = state.events.find((e) => e.id === msg.eventId);
