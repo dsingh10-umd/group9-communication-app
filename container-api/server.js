@@ -63,18 +63,26 @@ const sharedKeyCredential = new StorageSharedKeyCredential(accountName, accountK
 const blobServiceClient = BlobServiceClient.fromConnectionString(blobConnStr);
 const blobContainerClient = blobServiceClient.getContainerClient(containerName);
 
-function getReadSasUrl(blobName) {
+function getReadSasUrl(blobName, downloadFileName = null) {
   if (!blobName) return null;
   const expiresOn = new Date(Date.now() + 60 * 60 * 1000);
+  const sasOptions = {
+    containerName,
+    blobName,
+    permissions: BlobSASPermissions.parse("r"),
+    expiresOn,
+  };
+
+  if (downloadFileName) {
+    const safeDownloadName = String(downloadFileName).replace(/["\r\n]/g, "_");
+    sasOptions.contentDisposition = `attachment; filename="${safeDownloadName}"`;
+  }
+
   const sasToken = generateBlobSASQueryParameters(
-    {
-      containerName,
-      blobName,
-      permissions: BlobSASPermissions.parse("r"),
-      expiresOn,
-    },
+    sasOptions,
     sharedKeyCredential
   ).toString();
+
   return `${blobContainerClient.getBlockBlobClient(blobName).url}?${sasToken}`;
 }
 
@@ -308,9 +316,12 @@ app.get("/api/messages", async (req, res) => {
       parameters: [{ name: "@channelId", value: channelId }],
     };
     const { resources } = await messagesContainer.items.query(querySpec).fetchAll();
-    const messages = resources.map((doc) => ({
+   const messages = resources.map((doc) => ({
       ...doc,
       fileUrl: doc.blobName ? getReadSasUrl(doc.blobName) : null,
+      downloadUrl: doc.blobName
+        ? getReadSasUrl(doc.blobName, doc.fileName || doc.blobName)
+        : null,
     }));
     res.json({ channelId, messages });
   } catch (err) {
@@ -361,6 +372,9 @@ app.post("/api/messages", upload.single("file"), async (req, res) => {
     res.status(201).json({
       ...created,
       fileUrl: created.blobName ? getReadSasUrl(created.blobName) : null,
+      downloadUrl: created.blobName
+        ? getReadSasUrl(created.blobName, created.fileName || created.blobName)
+        : null,
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
