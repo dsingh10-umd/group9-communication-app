@@ -1226,6 +1226,7 @@
       state.workspaces = (ws.length ? ws : [DEFAULT_WORKSPACE]).sort((a, b) => (a.id === DEFAULT_WORKSPACE.id ? -1
         : b.id === DEFAULT_WORKSPACE.id ? 1 : String(a.createdAt).localeCompare(String(b.createdAt))));
       state.channels = chs;
+      renderRail();
     }
 
     async function loadEvents() {
