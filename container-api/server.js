@@ -384,8 +384,17 @@ app.post("/api/messages", upload.single("file"), async (req, res) => {
 app.get("/api/events", async (req, res) => {
   try {
     const { resources } = await eventsContainer.items
-      .query("SELECT * FROM c ORDER BY c.date ASC, c.time ASC")
+      .query("SELECT * FROM c")
       .fetchAll();
+
+    resources.sort((a, b) => {
+      const dateCmp = String(a.date || "").localeCompare(String(b.date || ""));
+      if (dateCmp !== 0) return dateCmp;
+      return String(a.time || a.startTime || "").localeCompare(
+        String(b.time || b.startTime || "")
+      );
+    });
+
     res.json({ events: resources });
   } catch (err) {
     res.status(500).json({ error: err.message });
