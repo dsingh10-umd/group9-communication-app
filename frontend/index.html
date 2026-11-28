@@ -1050,6 +1050,8 @@
       state.channelId = pick ? pick.id : null;
       showView("workspace");
       renderChat();
+      messageSignature = "";
+      startMessagePolling();
     }
 
     function openHome() {
@@ -1059,6 +1061,8 @@
       state.channelId = pick ? pick.id : null;
       showView("home");
       renderChat();
+      messageSignature = "";
+      startMessagePolling();
     }
 
     function openCalendar(date) {
@@ -1068,6 +1072,7 @@
       }
       showView("calendar");
       renderCalendarBoard();
+      stopMessagePolling();
     }
 
     // Jump straight to any channel or DM, from anywhere
@@ -1084,6 +1089,8 @@
         showView("workspace");
       }
       renderChat();
+      messageSignature = "";
+      startMessagePolling();
     }
 
     $("rail-home").addEventListener("click", openHome);
@@ -1546,39 +1553,113 @@
       return row;
     }
 
-    async function loadMessages() {
-      const seq = ++loadSeq;
-      const list = $("message-list");
-      let messages;
-      try {
-        messages = await fetchMessages(state.channelId);
-      } catch (err) {
-        if (seq !== loadSeq) return;
-        console.error("Loading messages failed:", err);
-        list.replaceChildren(channelIntro(), el("div", "load-error", "Couldn't load messages. Try again in a moment."));
-        return;
-      }
-      if (seq !== loadSeq) return; // switched channels while this was loading
+    async function loadMessages({ forceScroll = false, silent = false } = {}) {
+  const seq = ++loadSeq;
+  const list = $("message-list");
+  if (!state.channelId) {
+    list.replaceChildren(channelIntro());
+    messageSignature = "";
+    return;
+  }
 
-      const frag = document.createDocumentFragment();
-      frag.appendChild(channelIntro());
-      let prev = null;
-      messages.forEach((msg) => {
-        const parsed = new Date(msg.createdAt);
-        const when = isNaN(parsed) ? null : parsed;
-        if (when && (!prev || !prev.when || !sameDay(prev.when, when))) {
-          frag.appendChild(el("div", "date-divider", when.toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" })));
-          prev = null; // a new day starts a new group
-        }
-        // Same person within 7 minutes: tuck under the previous message.
-        const grouped = Boolean(prev && when && prev.when && !msg.eventId && !prev.eventId
-          && userKey(prev.userId) === userKey(msg.userId) && when - prev.when < GROUP_WINDOW_MS);
-        frag.appendChild(renderMessage(msg, when, grouped));
-        prev = { userId: msg.userId, when, eventId: msg.eventId };
-      });
-      list.replaceChildren(frag);
-      list.scrollTop = list.scrollHeight;
+  const distanceFromBottom = list.scrollHeight - list.scrollTop - list.clientHeight;
+  const shouldStickToBottom = forceScroll || distanceFromBottom < 80;
+
+  let messages;
+  try {
+    messages = await fetchMessages(state.channelId);
+  } catch (err) {
+    if (seq !== loadSeq) return;
+    console.error("Loading messages failed:", err);
+    if (!silent) {
+      list.replaceChildren(channelIntro(), el("div", "load-error", "Couldn't load messages. Try again in a moment."));
     }
+    return;
+  }
+  if (seq !== loadSeq) return; // switched channels while this was loading
+
+  const nextSig = messagesFingerprint(messages);
+  if (silent && !forceScroll && nextSig === messageSignature) {
+    return;
+  }
+  messageSignature = nextSig;
+
+  const prevScrollTop = list.scrollTop;
+  const frag = document.createDocumentFragment();
+  frag.appendChild(channelIntro());
+  let prev = null;
+  messages.forEach((msg) => {
+    const parsed = new Date(msg.createdAt);
+    const when = isNaN(parsed) ? null : parsed;
+    if (when && (!prev || !prev.when || !sameDay(prev.when, when))) {
+      frag.appendChild(el("div", "date-divider", when.toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" })));
+      prev = null; // a new day starts a new group
+    }
+    // Same person within 7 minutes: tuck under the previous message.
+    const grouped = Boolean(prev && when && prev.when && !msg.eventId && !prev.eventId
+      && userKey(prev.userId) === userKey(msg.userId) && when - prev.when < GROUP_WINDOW_MS);
+    frag.appendChild(renderMessage(msg, when, grouped));
+    prev = { userId: msg.userId, when, eventId: msg.eventId };
+  });
+  list.replaceChildren(frag);
+
+  if (shouldStickToBottom) {
+    list.scrollTop = list.scrollHeight;
+  } else {
+    list.scrollTop = prevScrollTop;
+  }
+}
+    
+    
+    const POLL_INTERVAL_MS = 4000;
+let pollTimer = null;
+let isPollingTick = false;
+let messageSignature = "";
+
+function messagesFingerprint(messages) {
+  return JSON.stringify(
+    (messages || []).map((m) => [
+      m.id,
+      m.text || "",
+      m.fileName || "",
+      m.eventId || "",
+      m.createdAt || "",
+    ])
+  );
+}
+
+function stopMessagePolling() {
+  if (pollTimer !== null) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function startMessagePolling() {
+  stopMessagePolling();
+  if (state.view === "calendar" || !state.channelId) return;
+
+  pollTimer = setInterval(async () => {
+    if (document.hidden || isPollingTick) return;
+    if (state.view === "calendar" || !state.channelId) return;
+
+    isPollingTick = true;
+    try {
+      await loadMessages({ silent: true, forceScroll: false });
+    } finally {
+      isPollingTick = false;
+    }
+  }, POLL_INTERVAL_MS);
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && state.view !== "calendar" && state.channelId) {
+    loadMessages({ silent: true });
+    startMessagePolling();
+  }
+});
+    
+    
 
     // ---------- Composer ----------
     const textInput = $("message-text");
