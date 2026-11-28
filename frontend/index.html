@@ -1636,6 +1636,34 @@ function stopMessagePolling() {
   }
 }
 
+let workspaceChannelSignature = "";
+
+    function buildWorkspaceChannelSignature(workspaces, channels) {
+      const wsPart = (workspaces || []).map((w) => `${w.id}:${w.name}:${(w.members || []).join(",")}`).join("|");
+      const chPart = (channels || []).map((c) => `${c.id}:${c.workspaceId || ""}:${c.name}`).join("|");
+      return `${wsPart}##${chPart}`;
+    }
+
+    async function syncWorkspacesAndChannels() {
+      const user = currentUser();
+      if (!user) return;
+      const [ws, chs] = await Promise.all([
+        fetchWorkspaces(user).catch(() => null),
+        fetchChannels(user).catch(() => null),
+      ]);
+      if (!ws || !chs) return;
+
+      const sortedWs = (ws.length ? ws : [DEFAULT_WORKSPACE]).sort((a, b) => (a.id === DEFAULT_WORKSPACE.id ? -1
+        : b.id === DEFAULT_WORKSPACE.id ? 1 : String(a.createdAt).localeCompare(String(b.createdAt))));
+      const nextSig = buildWorkspaceChannelSignature(sortedWs, chs);
+      if (nextSig === workspaceChannelSignature) return;
+
+      workspaceChannelSignature = nextSig;
+      state.workspaces = sortedWs;
+      state.channels = chs;
+      renderRail();
+    }
+
 function startMessagePolling() {
   stopMessagePolling();
   if (state.view === "calendar" || !state.channelId) return;
@@ -1647,6 +1675,7 @@ function startMessagePolling() {
     isPollingTick = true;
     try {
       await loadMessages({ silent: true, forceScroll: false });
+      await syncWorkspacesAndChannels();
     } finally {
       isPollingTick = false;
     }
@@ -1656,6 +1685,7 @@ function startMessagePolling() {
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && state.view !== "calendar" && state.channelId) {
     loadMessages({ silent: true });
+    syncWorkspacesAndChannels();
     startMessagePolling();
   }
 });
