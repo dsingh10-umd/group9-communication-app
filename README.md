@@ -5,16 +5,33 @@ This is the landing page for the INST347 Group 9 Project
 #Group 9 Communication Application
  Our team is developing one centralized collaboration platform. This allows users to have one location where users can interact one on one or in groups. Our application centralizes one location that allows for direct and group messaging, calendar information, scheduling and file sharing. This eliminates the need for users to have to pay for multiple different platforms allowing users to be more efficient. 
 
-## Table of Contents
--[Key Features]
--[Required Tools]
--[Team Roles]
 
-## Key Features 
-- Calendar Features
-- Individual Text Features
-- Group Text Features
-- File Storage 
+## Key Features
+* **Direct & Group Messaging:** Real-time/channel-based conversations and workspace organization.
+* **Calendar & Scheduling:** Shared event and schedule tracking.
+* **File Sharing & Downloads:** Upload attachments to cloud storage and download files with their original filenames.
+* **Weekly Summary Emails:** Automated digest emails sent via Azure Communication Services.
+
+## Tech Stack & Architecture
+* **Frontend:** Web client in `frontend/`
+* **Backend API:** Node.js service in `container-api/`
+* **Database:** Azure Cosmos DB (`CommunicationAppDb`), with setup scripts in `scripts/cosmos-setup/`
+* **Object Storage:** Azure Blob Storage for file attachments and time-limited read/download SAS links
+* **Email Delivery:** Azure Communication Services + Email Communication Services
+* **CI/CD:** Automated workflows in `.github/workflows/`
+
+## Project Structure
+* `container-api/` — Active backend API (`server.js` and related routes/logic)
+* `frontend/` — Frontend application files
+* `scripts/cosmos-setup/` — Cosmos DB initialization/setup scripts
+* `docs/` — Project documentation and diagrams
+* `api/` — Earlier/legacy API/function files
+* `.github/workflows/` — CI/CD pipeline configuration
+
+## Local Setup & Environment Variables
+1. Clone the repository and install dependencies in the relevant project folder(s):
+   ```bash
+   npm install
 
 ## Required Tools
 - Microsoft Azure
