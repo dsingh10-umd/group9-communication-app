@@ -1,7 +1,9 @@
+
 const express = require("express");
 const cors = require("cors");
 const multer = require("multer");
 const crypto = require("crypto");
+const { sendWeeklySummaryEmail } = require("./weeklySummary");
 const { CosmosClient } = require("@azure/cosmos");
 const {
   BlobServiceClient,
@@ -11,6 +13,7 @@ const {
 } = require("@azure/storage-blob");
 
 const app = express();
+app.use(express.json());
 const upload = multer({ storage: multer.memoryStorage() });
 const PORT = process.env.PORT || 8080;
 
@@ -66,6 +69,21 @@ const blobContainerClient = blobServiceClient.getContainerClient(containerName);
 function getReadSasUrl(blobName) {
   if (!blobName) return null;
   const expiresOn = new Date(Date.now() + 60 * 60 * 1000);
+<<<<<<< Updated upstream
+=======
+  const sasOptions = {
+    containerName,
+    blobName,
+    permissions: BlobSASPermissions.parse("r"),
+    expiresOn,
+  };
+  
+  if (downloadFileName) {
+    const safeDownloadName = String(downloadFileName).replace(/["\r\n]/g, "_");
+    sasOptions.contentDisposition = `attachment; filename="${safeDownloadName}"`;
+  }
+
+>>>>>>> Stashed changes
   const sasToken = generateBlobSASQueryParameters(
     {
       containerName,
@@ -78,9 +96,71 @@ function getReadSasUrl(blobName) {
   return `${blobContainerClient.getBlockBlobClient(blobName).url}?${sasToken}`;
 }
 
+async function summarizeMessagesWithGemini(messages = []) {
+  const formatted = messages
+    .slice(-100)
+    .map((msg) => {
+      const sender = msg.senderName || msg.senderId || msg.userId || "Unknown";
+      const time = msg.createdAt || msg.timestamp || "";
+      const text = String(msg.content || msg.text || msg.message || "").trim();
+      return text ? `[${time}] ${sender}: ${text}` : null;
+    })
+    .filter(Boolean)
+    .join("\n");
+
+  if (!formatted) {
+    return "No recent messages were sent in this period.";
+  }
+
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error("GEMINI_API_KEY is not set.");
+  }
+
+  const response = await fetch(
+    "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-goog-api-key": apiKey,
+      },
+      body: JSON.stringify({
+        contents: [
+          {
+            parts: [
+              {
+                text:
+                  "Summarize these chat messages concisely using short bullet points covering key topics, decisions, and action items. Do not invent facts not in the messages:\n\n" +
+                  formatted,
+              },
+            ],
+          },
+        ],
+      }),
+    }
+  );
+
+  if (!response.ok) {
+    const errText = await response.text();
+    throw new Error(`Gemini API error (${response.status}): ${errText}`);
+  }
+
+  const data = await response.json();
+  return (
+    data.candidates?.[0]?.content?.parts
+      ?.map((part) => part.text || "")
+      .join("")
+      .trim() || "Unable to generate a message summary."
+  );
+}
+
 app.get("/api/health", (req, res) => {
   res.json({ status: "ok", service: "azure-container-apps" });
 });
+
+
+
 
 app.post("/api/auth/login", (req, res) => {
   const name = (req.body?.userId || "").trim();
@@ -108,6 +188,70 @@ app.get("/api/users", async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 });
+
+
+app.post("/api/auth/login", (req, res) => {
+  // ...existing login route...
+});
+
+// Put the test route right here:
+app.post("/api/test/weekly-summary", async (req, res) => {
+  try {
+    const {
+      email,
+      displayName,
+      userId,
+      rangeLabel,
+      messageCount,
+      eventCount,
+      channelCount,
+      messages,
+    } = req.body || {};
+
+    if (!email) {
+      return res
+        .status(400)
+        .json({ error: "Please provide an 'email' in the request body." });
+    }
+
+    const user = {
+      email,
+      displayName: displayName || "Test User",
+      userId: userId || "test-user-1",
+    };
+
+    let aiSummary = "";
+    if (Array.isArray(messages) && messages.length > 0) {
+      try {
+        aiSummary = await summarizeMessagesWithGemini(messages);
+      } catch (aiErr) {
+        console.warn("Gemini summary fallback triggered:", aiErr.message);
+      }
+    }
+
+    const summary = {
+      rangeLabel: rangeLabel || "Past 7 Days (Test)",
+      messageCount: messageCount ?? (Array.isArray(messages) ? messages.length : 12),
+      eventCount: eventCount ?? 3,
+      channelCount: channelCount ?? 4,
+      aiSummary,
+    };
+
+    const result = await sendWeeklySummaryEmail(user, summary);
+    return res.status(200).json({
+      message: "Test weekly summary email sent.",
+      status: result?.status,
+      id: result?.id,
+      aiSummary: aiSummary || null,
+    });
+  } catch (err) {
+    console.error("POST /api/test/weekly-summary error:", err);
+    return res
+      .status(500)
+      .json({ error: err.message || "Failed to send test email." });
+  }
+});
+
 
 // ---------- Workspaces ----------
 // Workspace doc: { id, name, members (null = everyone), createdBy, createdAt }
@@ -447,6 +591,7 @@ app.delete("/api/events/:id", async (req, res) => {
   }
 });
 
+
 app.listen(PORT, () => {
-  console.log(`Container API listening on port ${PORT}`);
+  console.log(`Server running on port ${PORT}`);
 });
