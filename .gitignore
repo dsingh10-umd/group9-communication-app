@@ -5,6 +5,7 @@ node_modules/
 local.settings.json
 .env
 .env.*
+!.env.example
 
 # Editor and system files
 .vscode/

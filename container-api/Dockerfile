@@ -4,7 +4,7 @@ LABEL org.opencontainers.image.source="https://github.com/dsingh10-umd/group9-co
 WORKDIR /app
 COPY package*.json ./
 RUN npm ci --omit=dev
-COPY server.js ./
+COPY server.js weeklySummary.js ./
 ENV PORT=8080
 EXPOSE 8080
 CMD ["npm", "start"]

@@ -5,16 +5,103 @@ This is the landing page for the INST347 Group 9 Project
 #Group 9 Communication Application
  Our team is developing one centralized collaboration platform. This allows users to have one location where users can interact one on one or in groups. Our application centralizes one location that allows for direct and group messaging, calendar information, scheduling and file sharing. This eliminates the need for users to have to pay for multiple different platforms allowing users to be more efficient. 
 
-## Table of Contents
--[Key Features]
--[Required Tools]
--[Team Roles]
 
-## Key Features 
-- Calendar Features
-- Individual Text Features
-- Group Text Features
-- File Storage 
+## Key Features
+* **Direct & Group Messaging:** Real-time/channel-based conversations and workspace organization.
+* **Calendar & Scheduling:** Shared event and schedule tracking.
+* **File Sharing & Downloads:** Upload attachments to cloud storage and download files with their original filenames.
+* **AI Summaries & Weekly Emails:** Gemini summarizes any channel or DM. Send it to yourself once, or every Friday, through Azure Communication Services.
+
+## Tech Stack & Architecture
+* **Frontend:** Web client in `frontend/`
+* **Backend API:** Node.js service in `container-api/`
+* **Database:** Azure Cosmos DB (`CommunicationAppDb`), with setup scripts in `scripts/cosmos-setup/`
+* **Object Storage:** Azure Blob Storage for file attachments and time-limited read/download SAS links
+* **Email Delivery:** Azure Communication Services + Email Communication Services
+* **CI/CD:** Automated workflows in `.github/workflows/`
+
+## Project Structure
+* `container-api/` — Active backend API (`server.js` and related routes/logic)
+* `frontend/` — Frontend application files
+* `scripts/cosmos-setup/` — Cosmos DB initialization/setup scripts
+* `docs/` — Project documentation and diagrams
+* `api/` — Earlier/legacy API/function files
+* `.github/workflows/` — CI/CD pipeline configuration
+
+## Running the API locally
+
+You need Node.js 20.6 or newer, the Azure CLI, and access to the `Group9-CommunicationApp` resource group.
+
+**1. Install and create your `.env`**
+
+```bash
+cd container-api
+npm ci
+cp .env.example .env
+```
+
+`.env` is gitignored. Never commit it or paste its values anywhere.
+
+**2. Fill in the Azure values**
+
+Sign in with `az login`, then run this from `container-api/`. It writes the secrets straight into `.env` without printing them:
+
+```bash
+RG=Group9-CommunicationApp
+APP=group9-commapp-api
+COSMOS=$(az containerapp secret show -n $APP -g $RG --secret-name cosmos-conn --query value -o tsv)
+BLOB=$(az containerapp secret show -n $APP -g $RG --secret-name blob-conn --query value -o tsv)
+ACS=$(az communication list-key -n Group9-CommunicationServiceApp -g $RG --query primaryConnectionString -o tsv)
+DOMAIN=$(az communication email domain show --email-service-name email-com-serv -n AzureManagedDomain -g $RG --query mailFromSenderDomain -o tsv)
+sed -i.bak \
+  -e "s|^COSMOS_CONNECTION_STRING=.*|COSMOS_CONNECTION_STRING=$COSMOS|" \
+  -e "s|^BLOB_CONNECTION_STRING=.*|BLOB_CONNECTION_STRING=$BLOB|" \
+  -e "s|^ACS_EMAIL_CONNECTION_STRING=.*|ACS_EMAIL_CONNECTION_STRING=$ACS|" \
+  -e "s|^ACS_SENDER_ADDRESS=.*|ACS_SENDER_ADDRESS=DoNotReply@$DOMAIN|" \
+  -e "s|^CRON_SECRET=.*|CRON_SECRET=$(openssl rand -hex 24)|" \
+  .env && rm .env.bak
+```
+
+Then open `.env` and paste your own Gemini key after `GEMINI_API_KEY=` (free at https://aistudio.google.com/apikey).
+
+**3. Start the API and the site**
+
+```bash
+# terminal 1, in container-api/
+npm run dev          # API on http://localhost:3001
+
+# terminal 2, in frontend/
+node server.js       # site on http://localhost:8080
+```
+
+Open **http://localhost:8080/?api=http://localhost:3001**. The `?api=` part points the page at your local API. Without it the page uses the live Azure API. The override only works on localhost.
+
+Local runs use the shared team Cosmos DB, so you see the same channels and messages as everyone else. Anything you post locally is real.
+
+## AI summaries and weekly emails
+
+* **Summarize** (top right of any channel or DM) asks Gemini for a bullet summary of the last 7 days.
+* **Email me this** in that popup emails the same summary through Azure Communication Services. Limits: 3 emails per address per hour and 10 per visitor per hour.
+* Ticking **every Friday evening** saves a subscription (Cosmos container `Subscriptions`, created automatically). Every email has an unsubscribe link.
+* The `Weekly summary emails` workflow (`.github/workflows/weekly-summary.yml`) runs Fridays at 23:00 UTC, which is 6 PM Eastern in winter and 7 PM in summer. It calls `POST /api/summary/weekly-run`. Nobody gets emailed twice in one week, and quiet channels are skipped.
+
+To test the weekly run locally (it emails every subscriber whose last email was over 6 days ago; add `?force=1` to ignore that):
+
+```bash
+curl -X POST http://localhost:3001/api/summary/weekly-run -H "x-cron-secret: <CRON_SECRET from your .env>"
+```
+
+**Before this works in production**, the Container App needs these extra settings, and the repo needs one Actions secret:
+
+| Where | Name | Value |
+| --- | --- | --- |
+| Container App `group9-commapp-api` | `GEMINI_API_KEY` | Team Gemini key |
+| Container App | `ACS_EMAIL_CONNECTION_STRING` | From `Group9-CommunicationServiceApp` keys |
+| Container App | `ACS_SENDER_ADDRESS` | `DoNotReply@<managed domain>` |
+| Container App | `CRON_SECRET` | Long random string |
+| GitHub repo Actions secrets | `WEEKLY_SUMMARY_SECRET` | Same value as `CRON_SECRET` |
+
+Scheduled workflows only run from `main`, so the Friday emails start once this is merged.
 
 ## Required Tools
 - Microsoft Azure

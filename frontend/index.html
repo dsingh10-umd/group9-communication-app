@@ -30,7 +30,7 @@
     .login-card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 2rem; width: 100%; max-width: 400px; }
     .login-card h1 { margin-top: 0; font-size: 1.4rem; }
     .login-card label, dialog label { display: block; margin: 0.85rem 0 0.35rem; color: var(--muted); font-size: 0.85rem; }
-    .login-card input, dialog input[type="text"], dialog input[type="date"], dialog input[type="time"], dialog select, dialog textarea {
+    .login-card input, dialog input[type="text"], dialog input[type="email"], dialog input[type="date"], dialog input[type="time"], dialog select, dialog textarea {
       width: 100%;
       padding: 0.6rem;
       border-radius: 8px;
@@ -121,6 +121,27 @@
     .chat-topic { color: var(--muted); font-size: 0.85rem; border-left: 1px solid var(--border); padding-left: 0.75rem; margin-left: 0.25rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0; }
     .chat-topic:empty { visibility: hidden; }
     .chat-header button { margin: 0 0 0 auto; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font-size: 0.85rem; }
+    .chat-header button + button { margin-left: 0; }
+
+    /* AI summary dialog */
+    .summary-body { margin-top: 1rem; font-size: 0.92rem; line-height: 1.55; max-height: 55vh; overflow-y: auto; }
+    .summary-body ul { margin: 0; padding-left: 1.2rem; }
+    .summary-body li + li { margin-top: 0.45rem; }
+    .summary-body p { margin: 0 0 0.5rem; }
+    .summary-body .muted { color: var(--muted); }
+    .summary-body .error { color: var(--danger); }
+    .summary-loading { display: flex; align-items: center; gap: 0.6rem; color: var(--muted); }
+    .summary-loading::before { content: ""; width: 16px; height: 16px; border: 2px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: spin 0.8s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .summary-email { margin-top: 1.1rem; padding-top: 1rem; border-top: 1px solid var(--border); }
+    .summary-email label { display: block; font-size: 0.82rem; color: var(--muted); margin-bottom: 0.4rem; }
+    .summary-email-row { display: flex; gap: 0.5rem; }
+    .summary-email-row input { flex: 1; min-width: 0; margin: 0; }
+    .summary-email-row button { margin-top: 0; white-space: nowrap; }
+    dialog .summary-email label.summary-weekly { display: flex; margin: 0.6rem 0 0; font-size: 0.85rem; color: var(--text); }
+    .summary-email-status { font-size: 0.82rem; margin-top: 0.45rem; min-height: 1em; }
+    .summary-email-status.ok { color: var(--success); }
+    .summary-email-status.error { color: var(--danger); }
 
     #message-list { flex: 1; overflow-y: auto; padding: 0 0 1rem; }
     .channel-intro { padding: 2rem 1.25rem 0.5rem; color: var(--muted); }
@@ -364,6 +385,10 @@
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18M12 14v4M10 16h4"/></svg>
           <span>Schedule meeting</span>
         </button>
+        <button type="button" id="summary-btn" class="secondary" title="AI summary of the last 7 days in this conversation">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/></svg>
+          <span>Summarize</span>
+        </button>
       </header>
 
       <div id="message-list" aria-live="polite"></div>
@@ -510,6 +535,30 @@
     </div>
   </dialog>
 
+  <!-- AI summary -->
+  <dialog id="summary-dialog" class="wide">
+    <h3 id="summary-title">Summary</h3>
+    <p id="summary-sub" class="dialog-sub"></p>
+    <div id="summary-body" class="summary-body" aria-live="polite"></div>
+    <form id="summary-email-form" class="summary-email hidden" novalidate>
+      <label for="summary-email">Email this summary to</label>
+      <div class="summary-email-row">
+        <input id="summary-email" type="email" autocomplete="email" placeholder="you@umd.edu" required />
+        <button type="submit" id="summary-send" class="secondary">Email me this</button>
+      </div>
+      <label class="check-row summary-weekly">
+        <input type="checkbox" id="summary-weekly" />
+        Also send me this conversation's summary every Friday evening
+      </label>
+      <div id="summary-email-status" class="summary-email-status" aria-live="polite"></div>
+    </form>
+    <div class="dialog-actions">
+      <button type="button" id="summary-refresh" class="secondary left">Regenerate</button>
+      <button type="button" id="summary-copy" class="secondary">Copy</button>
+      <button type="button" class="primary" data-close>Done</button>
+    </div>
+  </dialog>
+
   <!-- Image preview -->
   <dialog id="lightbox" class="lightbox" aria-label="Image preview">
     <button type="button" class="lightbox-close" data-close aria-label="Close preview">×</button>
@@ -524,7 +573,12 @@
   <script>
     // Our Azure Container App (container-api/). Set this to "" to test with
     // browser-only storage instead of the shared team data.
-    const API_BASE = "https://group9-commapp-api.bluewave-00ee4a1b.centralus.azurecontainerapps.io";
+    // For local testing, open http://localhost:8080/?api=http://localhost:3001 to use a local API.
+    // The override only works on localhost so nobody can repoint the live site with a link.
+    const LOCAL_API = ["localhost", "127.0.0.1"].includes(location.hostname)
+      ? new URLSearchParams(location.search).get("api")
+      : null;
+    const API_BASE = LOCAL_API || "https://group9-commapp-api.bluewave-00ee4a1b.centralus.azurecontainerapps.io";
 
     const TEAM_ROSTER = ["Briana", "Devansh", "Prithvi", "Ashwin", "Malachi"];
     const DEFAULT_WORKSPACE = { id: "group9", name: "Group 9", members: null };
@@ -1050,6 +1104,8 @@
       state.channelId = pick ? pick.id : null;
       showView("workspace");
       renderChat();
+      messageSignature = "";
+      startMessagePolling();
     }
 
     function openHome() {
@@ -1059,6 +1115,8 @@
       state.channelId = pick ? pick.id : null;
       showView("home");
       renderChat();
+      messageSignature = "";
+      startMessagePolling();
     }
 
     function openCalendar(date) {
@@ -1068,6 +1126,7 @@
       }
       showView("calendar");
       renderCalendarBoard();
+      stopMessagePolling();
     }
 
     // Jump straight to any channel or DM, from anywhere
@@ -1084,6 +1143,8 @@
         showView("workspace");
       }
       renderChat();
+      messageSignature = "";
+      startMessagePolling();
     }
 
     $("rail-home").addEventListener("click", openHome);
@@ -1219,6 +1280,7 @@
       state.workspaces = (ws.length ? ws : [DEFAULT_WORKSPACE]).sort((a, b) => (a.id === DEFAULT_WORKSPACE.id ? -1
         : b.id === DEFAULT_WORKSPACE.id ? 1 : String(a.createdAt).localeCompare(String(b.createdAt))));
       state.channels = chs;
+      renderRail();
     }
 
     async function loadEvents() {
@@ -1395,6 +1457,7 @@
         $("current-channel-title").textContent = state.view === "home" ? "Direct Messages" : "No channels";
         $("chat-topic").textContent = "";
         $("schedule-btn").classList.add("hidden");
+        $("summary-btn").classList.add("hidden");
         composer.classList.add("hidden");
         $("message-list").replaceChildren(el("div", "channel-intro", state.view === "home"
           ? "Start a conversation with the + next to Conversations."
@@ -1403,6 +1466,7 @@
       }
       composer.classList.remove("hidden");
       $("schedule-btn").classList.remove("hidden");
+      $("summary-btn").classList.toggle("hidden", !API_BASE);
       const isDm = ch.kind === "dm";
       $("chat-icon").textContent = isDm ? "@" : "#";
       $("current-channel-title").textContent = channelLabel(ch);
@@ -1435,27 +1499,26 @@
     }
 
     async function downloadFile(url, name) {
-      let href = url;
-      let revoke = false;
-      if (!url.startsWith("blob:")) {
-        // Cross-site links ignore the download attribute, so fetch the file first.
-        try {
-          href = URL.createObjectURL(await (await fetch(url)).blob());
-          revoke = true;
-        } catch {
-          openInNewTab(url);
-          return;
-        }
-      }
-      const a = document.createElement("a");
-      a.href = href;
-      a.download = name || "download";
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      if (revoke) setTimeout(() => URL.revokeObjectURL(href), 10000);
-    }
+  if (!url) return;
 
+  if (url.startsWith("blob:")) {
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name || "download";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    return;
+  }
+
+  // Direct navigation honors Content-Disposition: attachment from the SAS URL
+  const a = document.createElement("a");
+  a.href = url;
+  a.rel = "noopener";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
     // Image preview: click a picture to see it big, then open or download from there
     let lightboxFile = null;
     function openLightbox(url, name) {
@@ -1480,54 +1543,35 @@
     }
 
     function renderAttachment(msg) {
-      const wrap = el("div", "attachment");
-      const name = msg.fileName || "Attachment";
-      const isImage = (msg.fileType || "").startsWith("image/")
-        || /\.(png|jpe?g|gif|webp|bmp|svg|avif)$/i.test(msg.fileName || "");
+  const wrap = el("div", "attachment");
+  const name = msg.fileName || "Attachment";
+  const isImage = (msg.fileType || "").startsWith("image/")
+    || /\.(png|jpe?g|gif|webp|bmp|svg|avif)$/i.test(msg.fileName || "");
 
-      const build = (url, loading) => {
-        wrap.replaceChildren();
-        if (url && isImage) {
-          const thumb = el("button", "thumb");
-          thumb.type = "button";
-          thumb.setAttribute("aria-label", `Preview ${name}`);
-          const img = el("img");
-          img.src = url;
-          img.alt = name;
-          img.addEventListener("load", () => {
-            const list = $("message-list");
-            list.scrollTop = list.scrollHeight;
-          });
-          thumb.appendChild(img);
-          thumb.addEventListener("click", () => openLightbox(url, name));
-          wrap.appendChild(thumb);
-          return;
-        }
-        const card = el("div", "file-card");
-        const text = el("div", "file-text");
-        text.appendChild(el("span", "file-name", name));
-        const note = loading ? "Loading…" : url ? formatSize(msg.fileSize) : "File isn't available on this device";
-        if (note) text.appendChild(el("span", "file-note", note));
-        card.append(svgIcon(ICON.file, 26), text);
-        wrap.appendChild(card);
-        if (url) {
-          const actions = el("div", "attach-actions");
-          actions.append(
-            actionButton("Open in new tab", () => openInNewTab(url)),
-            actionButton("Download", () => downloadFile(url, name)),
-          );
-          wrap.appendChild(actions);
-        }
-      };
+  const viewUrl = safeUrl(msg.fileUrl);
+  const dlUrl = safeUrl(msg.downloadUrl || msg.fileUrl);
 
-      if (msg.fileId) {
-        build(null, true);
-        localFileUrl(msg.fileId).then((url) => build(url)).catch(() => build(""));
-      } else {
-        build(safeUrl(msg.fileUrl));
-      }
-      return wrap;
+  const build = (url, loading) => {
+    // ...
+    if (url) {
+      const actions = el("div", "attach-actions");
+      actions.append(
+        actionButton("Open in new tab", () => openInNewTab(url)),
+        actionButton("Download", () => downloadFile(dlUrl || url, name)),
+      );
+      wrap.appendChild(actions);
     }
+  };
+
+  if (msg.fileId) {
+    build(null, true);
+    localFileUrl(msg.fileId).then((url) => build(url)).catch(() => build(""));
+  } else {
+    build(viewUrl, false);
+  }
+  return wrap;
+}
+      
 
     function renderMeetingCard(msg) {
       const ev = state.events.find((e) => e.id === msg.eventId);
@@ -1566,39 +1610,143 @@
       return row;
     }
 
-    async function loadMessages() {
-      const seq = ++loadSeq;
-      const list = $("message-list");
-      let messages;
-      try {
-        messages = await fetchMessages(state.channelId);
-      } catch (err) {
-        if (seq !== loadSeq) return;
-        console.error("Loading messages failed:", err);
-        list.replaceChildren(channelIntro(), el("div", "load-error", "Couldn't load messages. Try again in a moment."));
-        return;
-      }
-      if (seq !== loadSeq) return; // switched channels while this was loading
+    async function loadMessages({ forceScroll = false, silent = false } = {}) {
+  const seq = ++loadSeq;
+  const list = $("message-list");
+  if (!state.channelId) {
+    list.replaceChildren(channelIntro());
+    messageSignature = "";
+    return;
+  }
 
-      const frag = document.createDocumentFragment();
-      frag.appendChild(channelIntro());
-      let prev = null;
-      messages.forEach((msg) => {
-        const parsed = new Date(msg.createdAt);
-        const when = isNaN(parsed) ? null : parsed;
-        if (when && (!prev || !prev.when || !sameDay(prev.when, when))) {
-          frag.appendChild(el("div", "date-divider", when.toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" })));
-          prev = null; // a new day starts a new group
-        }
-        // Same person within 7 minutes: tuck under the previous message.
-        const grouped = Boolean(prev && when && prev.when && !msg.eventId && !prev.eventId
-          && userKey(prev.userId) === userKey(msg.userId) && when - prev.when < GROUP_WINDOW_MS);
-        frag.appendChild(renderMessage(msg, when, grouped));
-        prev = { userId: msg.userId, when, eventId: msg.eventId };
-      });
-      list.replaceChildren(frag);
-      list.scrollTop = list.scrollHeight;
+  const distanceFromBottom = list.scrollHeight - list.scrollTop - list.clientHeight;
+  const shouldStickToBottom = forceScroll || distanceFromBottom < 80;
+
+  let messages;
+  try {
+    messages = await fetchMessages(state.channelId);
+  } catch (err) {
+    if (seq !== loadSeq) return;
+    console.error("Loading messages failed:", err);
+    if (!silent) {
+      list.replaceChildren(channelIntro(), el("div", "load-error", "Couldn't load messages. Try again in a moment."));
     }
+    return;
+  }
+  if (seq !== loadSeq) return; // switched channels while this was loading
+
+  const nextSig = messagesFingerprint(messages);
+  if (silent && !forceScroll && nextSig === messageSignature) {
+    return;
+  }
+  messageSignature = nextSig;
+
+  const prevScrollTop = list.scrollTop;
+  const frag = document.createDocumentFragment();
+  frag.appendChild(channelIntro());
+  let prev = null;
+  messages.forEach((msg) => {
+    const parsed = new Date(msg.createdAt);
+    const when = isNaN(parsed) ? null : parsed;
+    if (when && (!prev || !prev.when || !sameDay(prev.when, when))) {
+      frag.appendChild(el("div", "date-divider", when.toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" })));
+      prev = null; // a new day starts a new group
+    }
+    // Same person within 7 minutes: tuck under the previous message.
+    const grouped = Boolean(prev && when && prev.when && !msg.eventId && !prev.eventId
+      && userKey(prev.userId) === userKey(msg.userId) && when - prev.when < GROUP_WINDOW_MS);
+    frag.appendChild(renderMessage(msg, when, grouped));
+    prev = { userId: msg.userId, when, eventId: msg.eventId };
+  });
+  list.replaceChildren(frag);
+
+  if (shouldStickToBottom) {
+    list.scrollTop = list.scrollHeight;
+  } else {
+    list.scrollTop = prevScrollTop;
+  }
+}
+    
+    
+    const POLL_INTERVAL_MS = 4000;
+let pollTimer = null;
+let isPollingTick = false;
+let messageSignature = "";
+
+function messagesFingerprint(messages) {
+  return JSON.stringify(
+    (messages || []).map((m) => [
+      m.id,
+      m.text || "",
+      m.fileName || "",
+      m.eventId || "",
+      m.createdAt || "",
+    ])
+  );
+}
+
+function stopMessagePolling() {
+  if (pollTimer !== null) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+let workspaceChannelSignature = "";
+
+    function buildWorkspaceChannelSignature(workspaces, channels) {
+      const wsPart = (workspaces || []).map((w) => `${w.id}:${w.name}:${(w.members || []).join(",")}`).join("|");
+      const chPart = (channels || []).map((c) => `${c.id}:${c.workspaceId || ""}:${c.name}`).join("|");
+      return `${wsPart}##${chPart}`;
+    }
+
+    async function syncWorkspacesAndChannels() {
+      const user = currentUser();
+      if (!user) return;
+      const [ws, chs] = await Promise.all([
+        fetchWorkspaces(user).catch(() => null),
+        fetchChannels(user).catch(() => null),
+      ]);
+      if (!ws || !chs) return;
+
+      const sortedWs = (ws.length ? ws : [DEFAULT_WORKSPACE]).sort((a, b) => (a.id === DEFAULT_WORKSPACE.id ? -1
+        : b.id === DEFAULT_WORKSPACE.id ? 1 : String(a.createdAt).localeCompare(String(b.createdAt))));
+      const nextSig = buildWorkspaceChannelSignature(sortedWs, chs);
+      if (nextSig === workspaceChannelSignature) return;
+
+      workspaceChannelSignature = nextSig;
+      state.workspaces = sortedWs;
+      state.channels = chs;
+      renderRail();
+    }
+
+function startMessagePolling() {
+  stopMessagePolling();
+  if (state.view === "calendar" || !state.channelId) return;
+
+  pollTimer = setInterval(async () => {
+    if (document.hidden || isPollingTick) return;
+    if (state.view === "calendar" || !state.channelId) return;
+
+    isPollingTick = true;
+    try {
+      await loadMessages({ silent: true, forceScroll: false });
+      await syncWorkspacesAndChannels();
+    } finally {
+      isPollingTick = false;
+    }
+  }, POLL_INTERVAL_MS);
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && state.view !== "calendar" && state.channelId) {
+    loadMessages({ silent: true });
+    syncWorkspacesAndChannels();
+    startMessagePolling();
+  }
+});
+    
+    
 
     // ---------- Composer ----------
     const textInput = $("message-text");
@@ -1664,6 +1812,122 @@
     });
 
     $("schedule-btn").addEventListener("click", () => openEventDialog({ channelId: state.channelId }));
+
+    // ---------- AI summary ----------
+    // Gemini replies in Markdown. Build real list items and <strong> tags
+    // with DOM nodes (never innerHTML) so message text can't inject markup.
+    const SUMMARY_BULLET = /^\s*(?:[-*•]|\d+[.)])\s+/;
+    function withBold(node, text) {
+      text.split(/\*\*(.+?)\*\*/g).forEach((part, i) => {
+        if (part) node.appendChild(i % 2 ? el("strong", null, part) : document.createTextNode(part));
+      });
+      return node;
+    }
+    function renderSummary(markdown) {
+      const frag = document.createDocumentFragment();
+      let list = null;
+      String(markdown).split("\n").map((l) => l.trim()).filter(Boolean).forEach((line) => {
+        if (SUMMARY_BULLET.test(line)) {
+          if (!list) list = frag.appendChild(el("ul"));
+          list.appendChild(withBold(el("li"), line.replace(SUMMARY_BULLET, "")));
+        } else {
+          list = null;
+          frag.appendChild(withBold(el("p"), line.replace(/^#+\s*/, "")));
+        }
+      });
+      return frag;
+    }
+
+    let summaryText = "";
+    let summarySeq = 0;
+    async function loadSummary(fresh = false) {
+      const ch = findChannel(state.channelId);
+      if (!ch) return;
+      const seq = ++summarySeq;
+      const body = $("summary-body");
+      summaryText = "";
+      $("summary-copy").disabled = true;
+      $("summary-refresh").disabled = true;
+      $("summary-email-form").classList.add("hidden");
+      $("summary-email-status").textContent = "";
+      body.replaceChildren(el("div", "summary-loading", "Reading the last 7 days of messages…"));
+      try {
+        const res = await api("/api/summary", jsonBody("POST", { channelId: ch.id, userId: currentUser().userId, days: 7, fresh }));
+        if (seq !== summarySeq) return; // a newer request replaced this one
+        if (!res.messageCount) {
+          body.replaceChildren(el("p", "muted", "No messages in the last 7 days, so there's nothing to summarize yet."));
+          $("summary-sub").textContent = "Past 7 days";
+        } else {
+          summaryText = res.summary;
+          body.replaceChildren(renderSummary(res.summary));
+          $("summary-sub").textContent = `Past 7 days · ${res.messageCount} message${res.messageCount === 1 ? "" : "s"} · AI-generated, may miss details`;
+          $("summary-copy").disabled = false;
+          $("summary-email-form").classList.remove("hidden");
+        }
+      } catch (err) {
+        if (seq !== summarySeq) return;
+        body.replaceChildren(el("p", "error", err.message || "Couldn't get a summary."));
+      } finally {
+        if (seq === summarySeq) $("summary-refresh").disabled = false;
+      }
+    }
+
+    $("summary-btn").addEventListener("click", () => {
+      const ch = findChannel(state.channelId);
+      if (!ch) return;
+      $("summary-title").textContent = `Summary of ${ch.kind === "dm" ? "@" : "#"}${channelLabel(ch)}`;
+      $("summary-sub").textContent = "Past 7 days";
+      $("summary-dialog").showModal();
+      loadSummary();
+    });
+    $("summary-refresh").addEventListener("click", () => loadSummary(true));
+
+    // Remember the last address on this device only (a convenience, safe to lose).
+    const SUMMARY_EMAIL_KEY = "terpcomms.summaryEmail";
+    try { $("summary-email").value = localStorage.getItem(SUMMARY_EMAIL_KEY) || ""; } catch {}
+
+    $("summary-email-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const ch = findChannel(state.channelId);
+      const email = $("summary-email").value.trim();
+      const status = $("summary-email-status");
+      status.className = "summary-email-status";
+      if (!ch) return;
+      if (!$("summary-email").checkValidity() || !email) {
+        status.classList.add("error");
+        status.textContent = "Enter a valid email address.";
+        return;
+      }
+      $("summary-send").disabled = true;
+      status.textContent = "Sending…";
+      try {
+        const weekly = $("summary-weekly").checked;
+        await api("/api/summary/email", jsonBody("POST", { channelId: ch.id, userId: currentUser().userId, days: 7, email, weekly }));
+        try { localStorage.setItem(SUMMARY_EMAIL_KEY, email); } catch {}
+        status.classList.add("ok");
+        status.textContent = weekly
+          ? `Sent to ${email}, and you'll get one every Friday evening. Each email has an unsubscribe link.`
+          : `Sent to ${email}. Check spam if it isn't in your inbox.`;
+      } catch (err) {
+        status.classList.add("error");
+        status.textContent = err.message || "Couldn't send the email.";
+      } finally {
+        $("summary-send").disabled = false;
+      }
+    });
+    $("summary-copy").addEventListener("click", async () => {
+      const plain = summaryText.split("\n").map((l) => l.trim()).filter(Boolean)
+        .map((l) => (SUMMARY_BULLET.test(l) ? "- " + l.replace(SUMMARY_BULLET, "") : l))
+        .join("\n").replace(/\*\*(.+?)\*\*/g, "$1");
+      try {
+        await navigator.clipboard.writeText(plain);
+        $("summary-copy").textContent = "Copied";
+        setTimeout(() => ($("summary-copy").textContent = "Copy"), 1500);
+      } catch {
+        $("summary-copy").textContent = "Copy failed";
+      }
+    });
+    $("summary-dialog").addEventListener("close", () => { summarySeq++; });
 
     // ---------- Calendar (Teams-style) ----------
     function visibleDays() {

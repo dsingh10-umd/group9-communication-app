@@ -1,0 +1,41 @@
+# Sends the weekly AI summary emails every Friday evening.
+#
+# GitHub runs this on a timer and calls the API's protected weekly-run route,
+# which emails everyone who ticked "send me this every Friday" in the app.
+#
+# Setup (once):
+#   1. Container App group9-commapp-api needs a CRON_SECRET secret/env var.
+#   2. This repo needs a WEEKLY_SUMMARY_SECRET Actions secret with the same value.
+#
+# Notes:
+#   - Scheduled workflows only run from the default branch (main).
+#   - Cron is in UTC. 23:00 UTC Friday is 6 PM Eastern in winter (EST)
+#     and 7 PM in summer (EDT). GitHub can start scheduled runs a few minutes late.
+
+name: Weekly summary emails
+
+on:
+  schedule:
+    - cron: "0 23 * * 5"
+  workflow_dispatch: {}
+
+permissions: {}
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      API_URL: https://group9-commapp-api.bluewave-00ee4a1b.centralus.azurecontainerapps.io
+    steps:
+      - name: Trigger weekly summary run
+        env:
+          CRON_SECRET: ${{ secrets.WEEKLY_SUMMARY_SECRET }}
+        run: |
+          if [ -z "$CRON_SECRET" ]; then
+            echo "::error::WEEKLY_SUMMARY_SECRET isn't set in the repo's Actions secrets."
+            exit 1
+          fi
+          curl --fail-with-body -sS -X POST "$API_URL/api/summary/weekly-run" \
+            -H "x-cron-secret: $CRON_SECRET" \
+            --max-time 600

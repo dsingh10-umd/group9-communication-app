@@ -13,7 +13,8 @@ const {
 } = require("@azure/storage-blob");
 
 const app = express();
-app.use(express.json());
+// Container Apps puts one proxy in front of us; trust it so req.ip is the visitor's IP.
+app.set("trust proxy", 1);
 const upload = multer({ storage: multer.memoryStorage() });
 const PORT = process.env.PORT || 8080;
 
@@ -66,47 +67,55 @@ const sharedKeyCredential = new StorageSharedKeyCredential(accountName, accountK
 const blobServiceClient = BlobServiceClient.fromConnectionString(blobConnStr);
 const blobContainerClient = blobServiceClient.getContainerClient(containerName);
 
-function getReadSasUrl(blobName) {
+function getReadSasUrl(blobName, downloadFileName = null) {
   if (!blobName) return null;
   const expiresOn = new Date(Date.now() + 60 * 60 * 1000);
-<<<<<<< Updated upstream
-=======
   const sasOptions = {
     containerName,
     blobName,
     permissions: BlobSASPermissions.parse("r"),
     expiresOn,
   };
-  
+
   if (downloadFileName) {
     const safeDownloadName = String(downloadFileName).replace(/["\r\n]/g, "_");
     sasOptions.contentDisposition = `attachment; filename="${safeDownloadName}"`;
   }
 
->>>>>>> Stashed changes
   const sasToken = generateBlobSASQueryParameters(
-    {
-      containerName,
-      blobName,
-      permissions: BlobSASPermissions.parse("r"),
-      expiresOn,
-    },
+    sasOptions,
     sharedKeyCredential
   ).toString();
+
   return `${blobContainerClient.getBlockBlobClient(blobName).url}?${sasToken}`;
 }
 
+// Keep Gemini requests small. One giant pasted message would otherwise blow
+// through the per-minute token quota (free tier: 250k input tokens/min).
+const MAX_CHARS_PER_MESSAGE = 1000;
+const MAX_CHARS_TOTAL = 30000;
+
 async function summarizeMessagesWithGemini(messages = []) {
-  const formatted = messages
+  const lines = messages
     .slice(-100)
     .map((msg) => {
-      const sender = msg.senderName || msg.senderId || msg.userId || "Unknown";
+      const sender = String(msg.senderName || msg.senderId || msg.userId || "Unknown").slice(0, 50);
       const time = msg.createdAt || msg.timestamp || "";
-      const text = String(msg.content || msg.text || msg.message || "").trim();
+      let text = String(msg.content || msg.text || msg.message || "").trim();
+      if (!text && msg.fileName) text = `(shared a file: ${msg.fileName})`;
+      if (text.length > MAX_CHARS_PER_MESSAGE) text = text.slice(0, MAX_CHARS_PER_MESSAGE) + " …(truncated)";
       return text ? `[${time}] ${sender}: ${text}` : null;
     })
-    .filter(Boolean)
-    .join("\n");
+    .filter(Boolean);
+
+  // Walk back from the newest message until the budget runs out.
+  const kept = [];
+  let used = 0;
+  for (let i = lines.length - 1; i >= 0 && used + lines[i].length <= MAX_CHARS_TOTAL; i--) {
+    kept.unshift(lines[i]);
+    used += lines[i].length + 1;
+  }
+  const formatted = kept.join("\n");
 
   if (!formatted) {
     return "No recent messages were sent in this period.";
@@ -131,7 +140,9 @@ async function summarizeMessagesWithGemini(messages = []) {
             parts: [
               {
                 text:
-                  "Summarize these chat messages concisely using short bullet points covering key topics, decisions, and action items. Do not invent facts not in the messages:\n\n" +
+                  "Summarize these chat messages in at most 6 short bullet points covering key topics, decisions and action items. " +
+                  "Start every bullet with \"- \" and you may bold a short label like **Deadline:**. No headings, no intro sentence. " +
+                  "Do not invent facts not in the messages:\n\n" +
                   formatted,
               },
             ],
@@ -168,6 +179,9 @@ app.post("/api/auth/login", (req, res) => {
   if (!name) {
     return res.status(400).json({ error: "Username or display name is required." });
   }
+  if (name.length > 50) {
+    return res.status(400).json({ error: "Names can be at most 50 characters." });
+  }
   const token = crypto.randomBytes(16).toString("hex");
   const loggedInAt = new Date().toISOString();
   // Remember who has signed in so they show up in the "new DM" member list.
@@ -189,69 +203,240 @@ app.get("/api/users", async (req, res) => {
   }
 });
 
+// ---------- AI summary ----------
+// Summarizes one channel or DM's recent messages with Gemini. The same
+// summary can be shown in the app (/api/summary) or emailed (/api/summary/email).
 
-app.post("/api/auth/login", (req, res) => {
-  // ...existing login route...
-});
+class HttpError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
 
-// Put the test route right here:
-app.post("/api/test/weekly-summary", async (req, res) => {
+// Short cache so "Email me this" right after viewing a summary doesn't pay for a second Gemini call.
+const summaryCache = new Map(); // key -> { at, result }
+const SUMMARY_CACHE_MS = 5 * 60 * 1000;
+
+async function buildChannelSummary({ channelId, userId, days, fresh = false }) {
+  channelId = String(channelId || "").trim();
+  const me = userKey(userId);
+  days = Math.min(Math.max(parseInt(days, 10) || 7, 1), 30);
+  if (!channelId) throw new HttpError(400, "channelId is required.");
+
+  // Same visibility rule as /api/channels: DMs only for their members.
+  const { resource: channel } = await channelsContainer.item(channelId, channelId).read().catch(() => ({}));
+  if (channel?.kind === "dm" && !(channel.members || []).map(userKey).includes(me)) {
+    throw new HttpError(403, "You're not in this conversation.");
+  }
+
+  const cacheKey = `${channelId}|${days}`;
+  const cached = summaryCache.get(cacheKey);
+  if (!fresh && cached && Date.now() - cached.at < SUMMARY_CACHE_MS) return { ...cached.result, channel };
+
+  const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+  const { resources: messages } = await messagesContainer.items
+    .query({
+      query:
+        "SELECT c.userId, c.text, c.fileName, c.createdAt FROM c " +
+        "WHERE (IS_DEFINED(c.channelId) ? c.channelId : 'general') = @channelId AND c.createdAt >= @since " +
+        "ORDER BY c.createdAt ASC",
+      parameters: [
+        { name: "@channelId", value: channelId },
+        { name: "@since", value: since },
+      ],
+    })
+    .fetchAll();
+
+  let summary = "";
+  if (messages.length > 0) {
+    if (!process.env.GEMINI_API_KEY) throw new HttpError(503, "AI summaries aren't set up on the server yet.");
+    try {
+      summary = await summarizeMessagesWithGemini(messages);
+    } catch (aiErr) {
+      console.error("Gemini summary error:", aiErr.message);
+      throw new HttpError(502, "The AI service didn't respond. Try again in a minute.");
+    }
+  }
+  const result = { channelId, days, messageCount: messages.length, summary };
+  summaryCache.set(cacheKey, { at: Date.now(), result });
+  return { ...result, channel };
+}
+
+const sendError = (res, err) => res.status(err.status || 500).json({ error: err.message });
+
+// Body: { channelId, userId, days (optional, 1-30, default 7), fresh (optional, skip cache) }
+app.post("/api/summary", async (req, res) => {
   try {
-    const {
-      email,
-      displayName,
-      userId,
-      rangeLabel,
-      messageCount,
-      eventCount,
-      channelCount,
-      messages,
-    } = req.body || {};
-
-    if (!email) {
-      return res
-        .status(400)
-        .json({ error: "Please provide an 'email' in the request body." });
-    }
-
-    const user = {
-      email,
-      displayName: displayName || "Test User",
-      userId: userId || "test-user-1",
-    };
-
-    let aiSummary = "";
-    if (Array.isArray(messages) && messages.length > 0) {
-      try {
-        aiSummary = await summarizeMessagesWithGemini(messages);
-      } catch (aiErr) {
-        console.warn("Gemini summary fallback triggered:", aiErr.message);
-      }
-    }
-
-    const summary = {
-      rangeLabel: rangeLabel || "Past 7 Days (Test)",
-      messageCount: messageCount ?? (Array.isArray(messages) ? messages.length : 12),
-      eventCount: eventCount ?? 3,
-      channelCount: channelCount ?? 4,
-      aiSummary,
-    };
-
-    const result = await sendWeeklySummaryEmail(user, summary);
-    return res.status(200).json({
-      message: "Test weekly summary email sent.",
-      status: result?.status,
-      id: result?.id,
-      aiSummary: aiSummary || null,
-    });
+    const { channel, ...result } = await buildChannelSummary(req.body || {});
+    res.json(result);
   } catch (err) {
-    console.error("POST /api/test/weekly-summary error:", err);
-    return res
-      .status(500)
-      .json({ error: err.message || "Failed to send test email." });
+    sendError(res, err);
   }
 });
 
+// Email limits. Anyone can type any address, so keep this from becoming a spam cannon.
+// In-memory, so limits reset when the container restarts. Fine for a class project.
+const EMAIL_RE = /^[^\s@<>()",;:]{1,64}@[^\s@<>()",;:]+\.[a-z]{2,}$/i;
+const emailLog = new Map(); // key -> [timestamps]
+function overLimit(key, max, windowMs) {
+  const now = Date.now();
+  const recent = (emailLog.get(key) || []).filter((t) => now - t < windowMs);
+  if (recent.length >= max) { emailLog.set(key, recent); return true; }
+  recent.push(now);
+  emailLog.set(key, recent);
+  return false;
+}
+
+// ---------- Weekly summary subscriptions ----------
+// Subscription doc: { id, email, channelId, userId, token, createdAt, lastSentAt }
+// One doc per (email, channel). The token is the secret in the unsubscribe link.
+let subscriptionsContainer = null;
+async function subscriptions() {
+  if (!subscriptionsContainer) {
+    // Serverless Cosmos account, so creating the container needs no throughput setting.
+    const { container } = await db.containers.createIfNotExists({ id: "Subscriptions", partitionKey: { paths: ["/id"] } });
+    subscriptionsContainer = container;
+  }
+  return subscriptionsContainer;
+}
+const subscriptionId = (email, channelId) =>
+  crypto.createHash("sha256").update(`${email}|${channelId}`).digest("hex").slice(0, 32);
+
+// Where unsubscribe links point. Set PUBLIC_API_URL if the API sits behind a different host.
+const publicBase = (req) => (process.env.PUBLIC_API_URL || `${req.protocol}://${req.get("host")}`).replace(/\/$/, "");
+
+const channelLabelFor = (channel, channelId) =>
+  channel?.kind === "dm" ? "Direct message" : "#" + String(channel?.name || channel?.id || channelId).slice(0, 50);
+
+async function emailChannelSummary({ email, userId, channelId, days, unsubscribeUrl, weekly }) {
+  const { channel, messageCount, summary, days: d } = await buildChannelSummary({ channelId, userId, days });
+  if (!messageCount) return { sent: false, messageCount: 0 };
+  const result = await sendWeeklySummaryEmail(
+    { email, displayName: String(userId || "").trim().slice(0, 50) || "there" },
+    {
+      rangeLabel: `${channelLabelFor(channel, channelId)}, past ${d} day${d === 1 ? "" : "s"}`,
+      messageCount,
+      aiSummary: summary,
+      unsubscribeUrl,
+      weekly,
+    }
+  );
+  return { sent: true, messageCount, status: result?.status };
+}
+
+// Body: { channelId, userId, days, email, weekly (optional: also send every Friday) }
+app.post("/api/summary/email", async (req, res) => {
+  try {
+    const email = String(req.body?.email || "").trim().toLowerCase();
+    const channelId = String(req.body?.channelId || "").trim();
+    const userId = String(req.body?.userId || "").trim().slice(0, 50);
+    const weekly = req.body?.weekly === true;
+    if (!EMAIL_RE.test(email) || email.length > 254) {
+      return res.status(400).json({ error: "Enter a valid email address." });
+    }
+    const HOUR = 60 * 60 * 1000;
+    if (overLimit(`to:${email}`, 3, HOUR) || overLimit(`ip:${req.ip}`, 10, HOUR)) {
+      return res.status(429).json({ error: "Too many summary emails. Try again in an hour." });
+    }
+
+    // Save the subscription first so the email can carry its unsubscribe link.
+    let unsubscribeUrl = null;
+    if (weekly) {
+      const container = await subscriptions();
+      const id = subscriptionId(email, channelId);
+      const { resource: existing } = await container.item(id, id).read().catch(() => ({}));
+      const token = existing?.token || crypto.randomBytes(16).toString("hex");
+      await container.items.upsert({
+        id, email, channelId, userId, token,
+        createdAt: existing?.createdAt || new Date().toISOString(),
+        lastSentAt: new Date().toISOString(),
+      });
+      unsubscribeUrl = `${publicBase(req)}/api/unsubscribe?token=${token}`;
+    }
+
+    const result = await emailChannelSummary({ email, userId, channelId, days: req.body?.days, unsubscribeUrl, weekly });
+    if (!result.sent) {
+      return res.status(400).json({ error: "Nothing to email. No messages in this period." });
+    }
+    res.json({ sent: true, weekly, status: result.status });
+  } catch (err) {
+    console.error("POST /api/summary/email error:", err.message);
+    sendError(res, err);
+  }
+});
+
+// Unsubscribe link from the email footer. Plain HTML because it opens in a browser.
+app.get("/api/unsubscribe", async (req, res) => {
+  const page = (msg) =>
+    res.type("html").send(
+      `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>TerpComms</title>` +
+      `<body style="font-family:system-ui,sans-serif;background:#0f172a;color:#f8fafc;display:grid;place-items:center;min-height:100vh;margin:0">` +
+      `<p style="max-width:28rem;padding:1rem;text-align:center">${msg}</p></body>`
+    );
+  try {
+    const token = String(req.query.token || "");
+    if (!/^[a-f0-9]{32}$/.test(token)) return page("That unsubscribe link isn't valid.");
+    const container = await subscriptions();
+    const { resources } = await container.items
+      .query({ query: "SELECT c.id FROM c WHERE c.token = @t", parameters: [{ name: "@t", value: token }] })
+      .fetchAll();
+    await Promise.all(resources.map((r) => container.item(r.id, r.id).delete().catch(() => {})));
+    page(resources.length ? "You're unsubscribed. No more weekly summaries for this conversation." : "You're already unsubscribed.");
+  } catch (err) {
+    console.error("GET /api/unsubscribe error:", err.message);
+    page("Something went wrong. Try the link again in a minute.");
+  }
+});
+
+// Called by the scheduled GitHub Actions workflow every Friday evening.
+// Protected by a shared secret in the x-cron-secret header (CRON_SECRET on the server).
+function cronAuthorized(req) {
+  const expected = process.env.CRON_SECRET || "";
+  const given = String(req.get("x-cron-secret") || "");
+  if (!expected) return false;
+  const hash = (v) => crypto.createHash("sha256").update(v).digest();
+  return crypto.timingSafeEqual(hash(expected), hash(given));
+}
+
+app.post("/api/summary/weekly-run", async (req, res) => {
+  if (!process.env.CRON_SECRET) return res.status(503).json({ error: "CRON_SECRET isn't set on the server." });
+  if (!cronAuthorized(req)) return res.status(401).json({ error: "Unauthorized." });
+
+  const report = { sent: 0, skippedQuiet: 0, skippedRecent: 0, failed: 0 };
+  try {
+    const container = await subscriptions();
+    const { resources: subs } = await container.items.query("SELECT * FROM c").fetchAll();
+    // If the workflow is retried, don't email anyone twice in the same week.
+    const sixDaysAgo = Date.now() - 6 * 24 * 60 * 60 * 1000;
+
+    // One at a time, so a big list doesn't trip the Gemini rate limit.
+    for (const sub of subs) {
+      if (sub.lastSentAt && Date.parse(sub.lastSentAt) > sixDaysAgo && req.query.force !== "1") {
+        report.skippedRecent++;
+        continue;
+      }
+      try {
+        const result = await emailChannelSummary({
+          email: sub.email,
+          userId: sub.userId,
+          channelId: sub.channelId,
+          days: 7,
+          unsubscribeUrl: `${publicBase(req)}/api/unsubscribe?token=${sub.token}`,
+          weekly: true,
+        });
+        if (!result.sent) { report.skippedQuiet++; continue; }
+        await container.items.upsert({ ...sub, lastSentAt: new Date().toISOString() });
+        report.sent++;
+      } catch (err) {
+        report.failed++;
+        console.error(`Weekly summary failed for subscription ${sub.id}:`, err.message);
+      }
+    }
+    console.log("Weekly summary run:", report);
+    res.json({ subscriptions: subs.length, ...report });
+  } catch (err) {
+    console.error("POST /api/summary/weekly-run error:", err.message);
+    res.status(500).json({ error: err.message, ...report });
+  }
+});
 
 // ---------- Workspaces ----------
 // Workspace doc: { id, name, members (null = everyone), createdBy, createdAt }
@@ -452,9 +637,12 @@ app.get("/api/messages", async (req, res) => {
       parameters: [{ name: "@channelId", value: channelId }],
     };
     const { resources } = await messagesContainer.items.query(querySpec).fetchAll();
-    const messages = resources.map((doc) => ({
+   const messages = resources.map((doc) => ({
       ...doc,
       fileUrl: doc.blobName ? getReadSasUrl(doc.blobName) : null,
+      downloadUrl: doc.blobName
+        ? getReadSasUrl(doc.blobName, doc.fileName || doc.blobName)
+        : null,
     }));
     res.json({ channelId, messages });
   } catch (err) {
@@ -505,6 +693,9 @@ app.post("/api/messages", upload.single("file"), async (req, res) => {
     res.status(201).json({
       ...created,
       fileUrl: created.blobName ? getReadSasUrl(created.blobName) : null,
+      downloadUrl: created.blobName
+        ? getReadSasUrl(created.blobName, created.fileName || created.blobName)
+        : null,
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -514,8 +705,17 @@ app.post("/api/messages", upload.single("file"), async (req, res) => {
 app.get("/api/events", async (req, res) => {
   try {
     const { resources } = await eventsContainer.items
-      .query("SELECT * FROM c ORDER BY c.date ASC, c.time ASC")
+      .query("SELECT * FROM c")
       .fetchAll();
+
+    resources.sort((a, b) => {
+      const dateCmp = String(a.date || "").localeCompare(String(b.date || ""));
+      if (dateCmp !== 0) return dateCmp;
+      return String(a.time || a.startTime || "").localeCompare(
+        String(b.time || b.startTime || "")
+      );
+    });
+
     res.json({ events: resources });
   } catch (err) {
     res.status(500).json({ error: err.message });
