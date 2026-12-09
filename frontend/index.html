@@ -1610,6 +1610,7 @@
       return row;
     }
 
+  const checkedEventIds = new Set(); // meetings we've already tried to look up
     async function loadMessages({ forceScroll = false, silent = false } = {}) {
   const seq = ++loadSeq;
   const list = $("message-list");
@@ -1635,7 +1636,15 @@
   }
   if (seq !== loadSeq) return; // switched channels while this was loading
 
-  const nextSig = messagesFingerprint(messages);
+// A teammate may have scheduled a meeting after we last loaded events
+const missing = messages.filter((m) => m.eventId && !state.events.some((e) => e.id === m.eventId));
+if (missing.length && missing.some((m) => !checkedEventIds.has(m.eventId))) {
+  missing.forEach((m) => checkedEventIds.add(m.eventId));
+  await loadEvents();
+  if (seq !== loadSeq) return;
+}
+
+const nextSig = messagesFingerprint(messages);
   if (silent && !forceScroll && nextSig === messageSignature) {
     return;
   }
