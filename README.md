@@ -78,6 +78,23 @@ Open **http://localhost:8080/?api=http://localhost:3001**. The `?api=` part poin
 
 Local runs use the shared team Cosmos DB, so you see the same channels and messages as everyone else. Anything you post locally is real.
 
+## Accounts, passwords and admins
+
+* Sign in with your name and password. Accounts made before passwords existed sign in with a blank password once, then have to set one before the app opens.
+* The lock icon next to **Sign out** changes your password.
+* Every API request needs a session token. The API takes your identity from that token, so nobody can post as someone else by editing a request. DMs can only be read or posted to by their members.
+* Passwords are hashed with scrypt. Cosmos stores only a hash of each session token (container `Sessions`, created automatically). Sessions last 30 days.
+
+**Admins** are the account names listed in the `ADMIN_USERS` setting (comma-separated, for example `Devansh,Briana`). The Team Role field has nothing to do with it. Admins get a shield icon that opens **Manage users**:
+
+* **Reset password** shows a one-time temporary password to give the person privately. They pick a new one the next time they sign in.
+* **Sign out** ends all of that person's sessions right away.
+* **Delete** removes the account and its sessions. Their messages stay.
+
+Admins can also delete any message. Everyone else can delete only their own.
+
+Set an admin's own password before adding their name to `ADMIN_USERS` on the live app. Until it has a password, anyone could claim that name.
+
 ## AI summaries and weekly emails
 
 * **Summarize** (top right of any channel or DM) asks Gemini for a bullet summary of the last 7 days.
@@ -99,6 +116,7 @@ curl -X POST http://localhost:3001/api/summary/weekly-run -H "x-cron-secret: <CR
 | Container App | `ACS_EMAIL_CONNECTION_STRING` | From `Group9-CommunicationServiceApp` keys |
 | Container App | `ACS_SENDER_ADDRESS` | `DoNotReply@<managed domain>` |
 | Container App | `CRON_SECRET` | Long random string |
+| Container App | `ADMIN_USERS` | Admin account names, e.g. `Devansh` |
 | GitHub repo Actions secrets | `WEEKLY_SUMMARY_SECRET` | Same value as `CRON_SECRET` |
 
 Scheduled workflows only run from `main`, so the Friday emails start once this is merged.

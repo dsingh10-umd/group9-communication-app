@@ -291,6 +291,23 @@ function tooManyFailures(key, max) {
 }
 const recordFailure = (key) => loginFailures.set(key, [...(loginFailures.get(key) || []), Date.now()]);
 
+// Admins come from the ADMIN_USERS setting (comma-separated account names),
+// never from anything a user can type, like the Team Role field.
+const ADMINS = new Set(String(process.env.ADMIN_USERS || "").split(",").map(userKey).filter(Boolean));
+const isAdmin = (name) => ADMINS.has(userKey(name));
+// No password yet, or an admin reset it to a temporary one.
+const needsNewPassword = (user) => !user?.passwordHash || !!user?.mustChangePassword;
+
+async function revokeSessions(name) {
+  const container = await sessions();
+  const { resources } = await container.items
+    .query({ query: "SELECT c.id FROM c WHERE c.userKey = @k", parameters: [{ name: "@k", value: userKey(name) }] })
+    .fetchAll();
+  await Promise.all(resources.map((r) => container.item(r.id, r.id).delete().catch(() => {})));
+  sessionCache.clear(); // so revoked tokens stop working right away
+  return resources.length;
+}
+
 // Body: { userId, password (optional until one is set), role }
 app.post("/api/auth/login", async (req, res) => {
   try {
@@ -327,7 +344,10 @@ app.post("/api/auth/login", async (req, res) => {
     await usersContainer.items.upsert(user);
 
     const token = await createSession(user);
-    res.json({ token, userId: user.userId, role: user.role, loggedInAt: now, needsPassword: !user.passwordHash });
+    res.json({
+      token, userId: user.userId, role: user.role, loggedInAt: now,
+      needsPassword: needsNewPassword(user), passwordWasReset: !!user.mustChangePassword, isAdmin: isAdmin(user.userId),
+    });
   } catch (err) {
     console.error("POST /api/auth/login error:", err.message);
     res.status(500).json({ error: "Sign-in failed. Try again." });
@@ -336,7 +356,10 @@ app.post("/api/auth/login", async (req, res) => {
 
 app.get("/api/auth/me", async (req, res) => {
   const user = await readUser(req.user.userId);
-  res.json({ userId: req.user.userId, role: user?.role || req.user.role, needsPassword: !user?.passwordHash });
+  res.json({
+    userId: req.user.userId, role: user?.role || req.user.role,
+    needsPassword: needsNewPassword(user), passwordWasReset: !!user?.mustChangePassword, isAdmin: isAdmin(req.user.userId),
+  });
 });
 
 // Body: { newPassword, currentPassword (required once a password exists) }
@@ -352,13 +375,14 @@ app.post("/api/auth/password", async (req, res) => {
     }
     const user = await readUser(req.user.userId);
     if (!user) return res.status(404).json({ error: "Account not found." });
-    if (user.passwordHash && !(await verifyPassword(currentPassword, user.passwordHash))) {
+    if (user.passwordHash && !user.mustChangePassword && !(await verifyPassword(currentPassword, user.passwordHash))) {
       return res.status(401).json({ error: "Your current password is wrong." });
     }
     await usersContainer.items.upsert({
       ...user,
       passwordHash: await hashPassword(newPassword),
       passwordSetAt: new Date().toISOString(),
+      mustChangePassword: false,
     });
     res.json({ ok: true });
   } catch (err) {
@@ -375,6 +399,95 @@ app.post("/api/auth/logout", async (req, res) => {
     await (await sessions()).item(id, id).delete().catch(() => {});
   }
   res.status(204).end();
+});
+
+// ---------- Admin ----------
+const requireAdmin = (req, res, next) =>
+  isAdmin(req.user?.userId) ? next() : res.status(403).json({ error: "Admins only." });
+
+app.get("/api/admin/users", requireAdmin, async (req, res) => {
+  try {
+    const { resources: users } = await usersContainer.items
+      .query("SELECT c.id, c.userId, c.role, c.lastSeen, c.passwordSetAt, c.mustChangePassword, IS_DEFINED(c.passwordHash) AS hasPassword FROM c")
+      .fetchAll();
+    const { resources: counts } = await (await sessions()).items
+      .query({
+        query: "SELECT c.userKey, COUNT(1) AS n FROM c WHERE c.expiresAt > @now GROUP BY c.userKey",
+        parameters: [{ name: "@now", value: new Date().toISOString() }],
+      })
+      .fetchAll();
+    const active = new Map(counts.map((c) => [c.userKey, c.n]));
+    res.json({
+      users: users
+        .map((u) => ({
+          key: u.id,
+          userId: String(u.userId || u.id).slice(0, 60), // some old test accounts have huge names
+          role: String(u.role || "").slice(0, 40),
+          lastSeen: u.lastSeen || null,
+          hasPassword: !!u.hasPassword,
+          mustChangePassword: !!u.mustChangePassword,
+          isAdmin: isAdmin(u.userId),
+          activeSessions: active.get(u.id) || 0,
+        }))
+        .sort((a, b) => String(b.lastSeen).localeCompare(String(a.lastSeen))),
+    });
+  } catch (err) {
+    console.error("GET /api/admin/users error:", err.message);
+    res.status(500).json({ error: "Couldn't load users." });
+  }
+});
+
+async function adminTarget(req, res) {
+  const key = String(req.params.key || "");
+  const { resource: user } = await usersContainer.item(key, key).read().catch(() => ({}));
+  if (!user) { res.status(404).json({ error: "User not found." }); return null; }
+  if (userKey(user.userId) === userKey(req.user.userId)) {
+    res.status(400).json({ error: "Use your own account settings for yourself." });
+    return null;
+  }
+  return user;
+}
+
+// Sets a one-time temporary password. The user signs in with it and must pick a new one.
+app.post("/api/admin/users/:key/reset-password", requireAdmin, async (req, res) => {
+  try {
+    const user = await adminTarget(req, res);
+    if (!user) return;
+    const tempPassword = crypto.randomBytes(9).toString("base64url"); // 12 characters
+    await usersContainer.items.upsert({ ...user, passwordHash: await hashPassword(tempPassword), mustChangePassword: true });
+    await revokeSessions(user.userId);
+    console.log(`Admin ${req.user.userId} reset the password for ${user.userId}`);
+    res.json({ userId: user.userId, tempPassword });
+  } catch (err) {
+    console.error("reset-password error:", err.message);
+    res.status(500).json({ error: "Couldn't reset the password." });
+  }
+});
+
+app.post("/api/admin/users/:key/sign-out", requireAdmin, async (req, res) => {
+  try {
+    const user = await adminTarget(req, res);
+    if (!user) return;
+    const revoked = await revokeSessions(user.userId);
+    console.log(`Admin ${req.user.userId} signed out ${user.userId} (${revoked} sessions)`);
+    res.json({ userId: user.userId, revoked });
+  } catch (err) {
+    res.status(500).json({ error: "Couldn't sign them out." });
+  }
+});
+
+// Deletes the account and its sessions. Their messages stay in the chat history.
+app.delete("/api/admin/users/:key", requireAdmin, async (req, res) => {
+  try {
+    const user = await adminTarget(req, res);
+    if (!user) return;
+    await revokeSessions(user.userId);
+    await usersContainer.item(user.id, user.id).delete();
+    console.log(`Admin ${req.user.userId} deleted the account ${user.userId}`);
+    res.status(204).end();
+  } catch (err) {
+    res.status(500).json({ error: "Couldn't delete the account." });
+  }
 });
 
 app.get("/api/users", async (req, res) => {
@@ -894,6 +1007,26 @@ app.post("/api/messages", upload.single("file"), async (req, res) => {
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+// Authors can delete their own messages; admins can delete any message.
+app.delete("/api/messages/:id", async (req, res) => {
+  try {
+    const id = String(req.params.id);
+    const { resource: msg } = await messagesContainer.item(id, id).read().catch(() => ({}));
+    if (!msg) return res.status(404).json({ error: "Message not found." });
+    const mine = userKey(msg.userId) === userKey(req.user.userId);
+    if (!mine && !isAdmin(req.user.userId)) {
+      return res.status(403).json({ error: "You can only delete your own messages." });
+    }
+    await messagesContainer.item(id, id).delete();
+    if (msg.blobName) await blobContainerClient.deleteBlob(msg.blobName).catch(() => {});
+    if (!mine) console.log(`Admin ${req.user.userId} deleted a message by ${String(msg.userId).slice(0, 50)}`);
+    res.status(204).end();
+  } catch (err) {
+    console.error("DELETE /api/messages error:", err.message);
+    res.status(500).json({ error: "Couldn't delete the message." });
   }
 });
 
