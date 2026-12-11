@@ -30,7 +30,12 @@
     .login-card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 2rem; width: 100%; max-width: 400px; }
     .login-card h1 { margin-top: 0; font-size: 1.4rem; }
     .login-card label, dialog label { display: block; margin: 0.85rem 0 0.35rem; color: var(--muted); font-size: 0.85rem; }
-    .login-card input, dialog input[type="text"], dialog input[type="email"], dialog input[type="date"], dialog input[type="time"], dialog select, dialog textarea {
+    .login-hint { color: var(--muted); font-size: 0.78rem; margin: 0.4rem 0 0; }
+    .login-error { color: var(--danger); font-size: 0.85rem; margin-top: 0.75rem; min-height: 1em; }
+    .login-error:empty { display: none; }
+    .link-btn { background: none; border: none; color: var(--link); cursor: pointer; font-size: 0.85rem; margin: 0.75rem auto 0; display: block; padding: 0.25rem; }
+    .link-btn:hover { text-decoration: underline; }
+    .login-card input, dialog input[type="text"], dialog input[type="email"], dialog input[type="password"], dialog input[type="date"], dialog input[type="time"], dialog select, dialog textarea {
       width: 100%;
       padding: 0.6rem;
       border-radius: 8px;
@@ -334,7 +339,10 @@
       <h1>TerpComms</h1>
       <p style="color: var(--muted); font-size: 0.9rem;">Sign in to access TerpComms workspaces, DMs, files, and calendar.</p>
       <label for="login-name">Display Name</label>
-      <input id="login-name" type="text" placeholder="e.g., Briana" required />
+      <input id="login-name" type="text" placeholder="e.g., Briana" autocomplete="username" maxlength="50" required />
+      <label for="login-password">Password</label>
+      <input id="login-password" type="password" autocomplete="current-password" maxlength="200" />
+      <p class="login-hint">New here, or haven't set a password yet? Leave it blank. You'll pick one next.</p>
       <label for="login-role">Team Role</label>
       <input id="login-role" type="text" list="role-suggestions" value="Member" placeholder="e.g., Team Lead, Developer, UI/UX" required />
       <datalist id="role-suggestions">
@@ -343,7 +351,22 @@
         <option value="UI/UX Designer"></option>
         <option value="Member"></option>
       </datalist>
-      <button type="submit" class="primary" style="width: 100%;">Enter Workspace</button>
+      <div id="login-error" class="login-error" role="alert"></div>
+      <button type="submit" id="login-submit" class="primary" style="width: 100%;">Enter Workspace</button>
+    </form>
+
+    <!-- Shown after signing in to an account that has no password yet -->
+    <form id="setup-password-form" class="login-card hidden" novalidate>
+      <h1>Set a password</h1>
+      <p style="color: var(--muted); font-size: 0.9rem;">Hi <strong id="setup-password-name"></strong>. Your account doesn't have a password yet. Pick one so nobody else can sign in as you.</p>
+      <input type="text" id="setup-password-username" autocomplete="username" hidden />
+      <label for="setup-password-new">New password (at least 8 characters)</label>
+      <input id="setup-password-new" type="password" autocomplete="new-password" minlength="8" maxlength="200" required />
+      <label for="setup-password-confirm">Confirm password</label>
+      <input id="setup-password-confirm" type="password" autocomplete="new-password" maxlength="200" required />
+      <div id="setup-password-error" class="login-error" role="alert"></div>
+      <button type="submit" id="setup-password-submit" class="primary" style="width: 100%;">Save password and continue</button>
+      <button type="button" id="setup-password-cancel" class="link-btn">Not you? Sign out</button>
     </form>
   </div>
 
@@ -371,7 +394,10 @@
           <strong id="active-user-name">User</strong>
           <span id="active-user-role">Role</span>
         </div>
-        <button id="switch-user-btn" type="button" class="secondary">Switch</button>
+        <button id="password-btn" type="button" class="icon-btn" title="Change password" aria-label="Change password">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+        </button>
+        <button id="switch-user-btn" type="button" class="secondary">Sign out</button>
       </div>
     </aside>
 
@@ -533,6 +559,25 @@
       <button type="button" class="secondary" data-close>Close</button>
       <button type="button" id="ev-edit" class="primary">Edit</button>
     </div>
+  </dialog>
+
+  <!-- Change password -->
+  <dialog id="password-dialog">
+    <form id="password-form" method="dialog" novalidate>
+      <h3>Change password</h3>
+      <input type="text" id="password-username" autocomplete="username" hidden />
+      <label for="password-current">Current password</label>
+      <input id="password-current" type="password" autocomplete="current-password" maxlength="200" required />
+      <label for="password-new">New password (at least 8 characters)</label>
+      <input id="password-new" type="password" autocomplete="new-password" minlength="8" maxlength="200" required />
+      <label for="password-confirm">Confirm new password</label>
+      <input id="password-confirm" type="password" autocomplete="new-password" maxlength="200" required />
+      <div id="password-error" class="dialog-error"></div>
+      <div class="dialog-actions">
+        <button type="button" class="secondary" data-close>Cancel</button>
+        <button type="submit" id="password-save" class="primary">Save</button>
+      </div>
+    </form>
   </dialog>
 
   <!-- AI summary -->
@@ -736,12 +781,22 @@
       }
     }
 
-    async function api(path, options) {
-      const res = await fetch(API_BASE + path, options);
+    async function api(path, options = {}) {
+      // Every request carries the session token. The API takes your identity from it.
+      const session = getSession();
+      const headers = new Headers(options.headers || {});
+      if (session?.token && session.token !== "local-preview") headers.set("Authorization", `Bearer ${session.token}`);
+      const res = await fetch(API_BASE + path, { ...options, headers });
       if (!res.ok) {
         let message = "";
         try { message = (await res.json()).error; } catch {}
-        throw new Error(message || `Request failed (status ${res.status})`);
+        // Session expired or was signed out elsewhere: back to the sign-in screen.
+        if (res.status === 401 && session && path !== "/api/auth/login" && path !== "/api/auth/password") {
+          signOutLocally("Your session ended. Please sign in again.");
+        }
+        const err = new Error(message || `Request failed (status ${res.status})`);
+        err.status = res.status;
+        throw err;
       }
       return res.status === 204 ? null : res.json();
     }
@@ -2336,15 +2391,64 @@ document.addEventListener("visibilitychange", () => {
     });
 
     // ---------- Sign in ----------
+    // Flow: name + password -> if the account has no password yet, the
+    // "Set a password" card appears and the app stays locked until one is saved.
+    let sessionChecked = false;
+
+    function clearSession() {
+      try { sessionStorage.removeItem("terpcomms_user"); } catch {}
+      sessionChecked = false;
+    }
+
+    function signOutLocally(message = "") {
+      clearSession();
+      Object.assign(state, { view: "workspace", workspaceId: DEFAULT_WORKSPACE.id, channelId: "general", lastChannel: {} });
+      document.querySelectorAll("dialog[open]").forEach((d) => d.close());
+      $("login-error").textContent = message;
+      renderAuthGate();
+    }
+
+    function showAuthCard(which) {
+      $("login-screen").classList.remove("hidden");
+      $("app-screen").classList.add("hidden");
+      $("login-form").classList.toggle("hidden", which !== "login");
+      $("setup-password-form").classList.toggle("hidden", which !== "setup");
+    }
+
     async function renderAuthGate() {
-      const user = getSession();
+      let user = getSession();
       if (!user) {
-        $("login-screen").classList.remove("hidden");
-        $("app-screen").classList.add("hidden");
+        showAuthCard("login");
+        $("login-name").focus();
         return;
       }
+
+      // Re-check the session once per page load (it may have expired, or the
+      // password may have been set in another tab).
+      if (API_BASE && !sessionChecked) {
+        try {
+          const me = await api("/api/auth/me");
+          user = { ...user, userId: me.userId, role: me.role, needsPassword: me.needsPassword };
+          setSession(user);
+          sessionChecked = true;
+        } catch (err) {
+          if (err.status === 401) return; // api() already sent us back to sign-in
+          console.warn("Couldn't check session:", err);
+        }
+      }
+
+      if (API_BASE && user.needsPassword) {
+        $("setup-password-name").textContent = user.userId;
+        $("setup-password-username").value = user.userId;
+        $("setup-password-error").textContent = "";
+        showAuthCard("setup");
+        $("setup-password-new").focus();
+        return;
+      }
+
       $("login-screen").classList.add("hidden");
       $("app-screen").classList.remove("hidden");
+      $("password-btn").classList.toggle("hidden", !API_BASE);
       $("active-user-name").textContent = user.userId;
       $("active-user-role").textContent = user.role;
       const av = $("user-avatar");
@@ -2370,29 +2474,93 @@ document.addEventListener("visibilitychange", () => {
       }
     }
 
+    // Network failures have no status; server errors do.
+    const authErrorText = (err) => (err.status ? err.message : "Can't reach the server. Check your connection and try again.");
+
     $("login-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const userId = $("login-name").value.trim();
       const role = $("login-role").value.trim() || "Member";
+      const password = $("login-password").value;
+      $("login-error").textContent = "";
       if (!userId) return;
-      if (API_BASE) {
-        try {
-          setSession(await api("/api/auth/login", jsonBody("POST", { userId, role })));
-          renderAuthGate();
-          return;
-        } catch (err) {
-          console.warn("Backend login unavailable, falling back to local session:", err);
-        }
+
+      // Offline preview mode (no API): no accounts, so no passwords.
+      if (!API_BASE) {
+        rememberLocalUser(userId);
+        setSession({ userId, role, token: "local-preview", loggedInAt: new Date().toISOString() });
+        renderAuthGate();
+        return;
       }
-      rememberLocalUser(userId);
-      setSession({ userId, role, token: "local-preview", loggedInAt: new Date().toISOString() });
-      renderAuthGate();
+
+      $("login-submit").disabled = true;
+      try {
+        const session = await api("/api/auth/login", jsonBody("POST", { userId, role, password }));
+        $("login-password").value = "";
+        setSession(session);
+        sessionChecked = true;
+        renderAuthGate();
+      } catch (err) {
+        // Never fall back to a local session here: a wrong password must not get anyone in.
+        $("login-error").textContent = authErrorText(err);
+        $("login-password").select();
+      } finally {
+        $("login-submit").disabled = false;
+      }
     });
 
-    $("switch-user-btn").addEventListener("click", () => {
-      try { sessionStorage.removeItem("terpcomms_user"); } catch {}
-      Object.assign(state, { view: "workspace", workspaceId: DEFAULT_WORKSPACE.id, channelId: "general", lastChannel: {} });
-      renderAuthGate();
+    $("setup-password-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const pw = $("setup-password-new").value;
+      const errBox = $("setup-password-error");
+      errBox.textContent = "";
+      if (pw.length < 8) { errBox.textContent = "Use at least 8 characters."; return; }
+      if (pw !== $("setup-password-confirm").value) { errBox.textContent = "The two passwords don't match."; return; }
+      $("setup-password-submit").disabled = true;
+      try {
+        await api("/api/auth/password", jsonBody("POST", { newPassword: pw }));
+        $("setup-password-new").value = "";
+        $("setup-password-confirm").value = "";
+        setSession({ ...getSession(), needsPassword: false });
+        renderAuthGate();
+      } catch (err) {
+        errBox.textContent = authErrorText(err);
+      } finally {
+        $("setup-password-submit").disabled = false;
+      }
+    });
+
+    async function signOut() {
+      if (API_BASE) await api("/api/auth/logout", { method: "POST" }).catch(() => {});
+      signOutLocally();
+    }
+    $("setup-password-cancel").addEventListener("click", signOut);
+    $("switch-user-btn").addEventListener("click", signOut);
+
+    // Change password (account already has one)
+    $("password-btn").addEventListener("click", () => {
+      ["password-current", "password-new", "password-confirm"].forEach((id) => ($(id).value = ""));
+      $("password-username").value = currentUser().userId;
+      $("password-error").textContent = "";
+      $("password-dialog").showModal();
+      $("password-current").focus();
+    });
+    $("password-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const errBox = $("password-error");
+      const newPassword = $("password-new").value;
+      errBox.textContent = "";
+      if (newPassword.length < 8) { errBox.textContent = "Use at least 8 characters."; return; }
+      if (newPassword !== $("password-confirm").value) { errBox.textContent = "The new passwords don't match."; return; }
+      $("password-save").disabled = true;
+      try {
+        await api("/api/auth/password", jsonBody("POST", { currentPassword: $("password-current").value, newPassword }));
+        $("password-dialog").close();
+      } catch (err) {
+        errBox.textContent = authErrorText(err);
+      } finally {
+        $("password-save").disabled = false;
+      }
     });
 
     renderAuthGate();

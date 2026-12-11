@@ -173,23 +173,208 @@ app.get("/api/health", (req, res) => {
 
 
 
-app.post("/api/auth/login", (req, res) => {
-  const name = (req.body?.userId || "").trim();
-  const role = (req.body?.role || "Member").trim();
-  if (!name) {
-    return res.status(400).json({ error: "Username or display name is required." });
+// ---------- Accounts and sessions ----------
+// User doc:    { id: userKey(name), userId, role, lastSeen, passwordHash?, passwordSetAt? }
+// Session doc: { id: sha256(token), userKey, userId, role, createdAt, expiresAt }
+// Accounts made before passwords existed can sign in with just their name once,
+// and the app makes them set a password before going any further.
+
+const SESSION_DAYS = 30;
+const PASSWORD_MIN = 8;
+const PASSWORD_MAX = 200;
+
+let sessionsContainer = null;
+async function sessions() {
+  if (!sessionsContainer) {
+    const { container } = await db.containers.createIfNotExists({ id: "Sessions", partitionKey: { paths: ["/id"] } });
+    sessionsContainer = container;
   }
-  if (name.length > 50) {
-    return res.status(400).json({ error: "Names can be at most 50 characters." });
+  return sessionsContainer;
+}
+
+const sha256 = (v) => crypto.createHash("sha256").update(v).digest("hex");
+
+// scrypt is built into Node and deliberately slow, which makes guessing expensive.
+// Stored as "scrypt$<salt>$<hash>" so the format can change later.
+function hashPassword(password) {
+  return new Promise((resolve, reject) => {
+    const salt = crypto.randomBytes(16);
+    crypto.scrypt(password, salt, 64, (err, key) =>
+      err ? reject(err) : resolve(`scrypt$${salt.toString("base64")}$${key.toString("base64")}`)
+    );
+  });
+}
+function verifyPassword(password, stored) {
+  return new Promise((resolve) => {
+    const [scheme, saltB64, hashB64] = String(stored || "").split("$");
+    if (scheme !== "scrypt" || !saltB64 || !hashB64) return resolve(false);
+    const expected = Buffer.from(hashB64, "base64");
+    crypto.scrypt(password, Buffer.from(saltB64, "base64"), expected.length, (err, key) =>
+      resolve(!err && crypto.timingSafeEqual(key, expected))
+    );
+  });
+}
+
+async function readUser(name) {
+  const id = userKey(name);
+  const { resource } = await usersContainer.item(id, id).read().catch(() => ({}));
+  return resource || null;
+}
+
+async function createSession(user) {
+  const token = crypto.randomBytes(32).toString("hex");
+  const now = Date.now();
+  await (await sessions()).items.create({
+    id: sha256(token),
+    userKey: userKey(user.userId),
+    userId: user.userId,
+    role: user.role || "Member",
+    createdAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + SESSION_DAYS * 24 * 60 * 60 * 1000).toISOString(),
+  });
+  return token;
+}
+
+// Short in-memory cache so every request doesn't cost a Cosmos read.
+const sessionCache = new Map(); // sha256(token) -> { at, session }
+const SESSION_CACHE_MS = 60 * 1000;
+
+async function sessionFromRequest(req) {
+  const match = /^Bearer ([a-f0-9]{64})$/.exec(req.get("authorization") || "");
+  if (!match) return null;
+  const id = sha256(match[1]);
+  const cached = sessionCache.get(id);
+  let session = cached && Date.now() - cached.at < SESSION_CACHE_MS ? cached.session : undefined;
+  if (session === undefined) {
+    const { resource } = await (await sessions()).item(id, id).read().catch(() => ({}));
+    session = resource || null;
+    sessionCache.set(id, { at: Date.now(), session });
   }
-  const token = crypto.randomBytes(16).toString("hex");
-  const loggedInAt = new Date().toISOString();
-  // Remember who has signed in so they show up in the "new DM" member list.
-  // A failed write shouldn't block login.
-  usersContainer.items
-    .upsert({ id: userKey(name), userId: name, role, lastSeen: loggedInAt })
-    .catch((err) => console.warn("User upsert failed:", err.message));
-  return res.status(200).json({ token, userId: name, role, loggedInAt });
+  if (!session || Date.parse(session.expiresAt) < Date.now()) return null;
+  return session;
+}
+
+// Routes anyone can call. Everything else needs a valid session.
+const PUBLIC_ROUTES = new Set([
+  "GET /api/health",
+  "POST /api/auth/login",
+  "GET /api/unsubscribe",           // the link in emails, protected by its own token
+  "POST /api/summary/weekly-run",   // the Friday workflow, protected by CRON_SECRET
+]);
+
+app.use("/api", async (req, res, next) => {
+  if (req.method === "OPTIONS" || PUBLIC_ROUTES.has(`${req.method} ${req.baseUrl}${req.path}`)) return next();
+  try {
+    const session = await sessionFromRequest(req);
+    if (!session) return res.status(401).json({ error: "Please sign in again." });
+    req.user = session;
+    // Identity always comes from the session, never from what the page sends.
+    req.query.userId = session.userId;
+    if (req.body && typeof req.body === "object" && !Array.isArray(req.body)) {
+      req.body.userId = session.userId;
+      req.body.createdBy = session.userId;
+    }
+    next();
+  } catch (err) {
+    console.error("Session check failed:", err.message);
+    res.status(500).json({ error: "Couldn't check your session. Try again." });
+  }
+});
+
+// Slow down password guessing: per account and per visitor, 15-minute window.
+const loginFailures = new Map();
+function tooManyFailures(key, max) {
+  const now = Date.now();
+  const recent = (loginFailures.get(key) || []).filter((t) => now - t < 15 * 60 * 1000);
+  loginFailures.set(key, recent);
+  return recent.length >= max;
+}
+const recordFailure = (key) => loginFailures.set(key, [...(loginFailures.get(key) || []), Date.now()]);
+
+// Body: { userId, password (optional until one is set), role }
+app.post("/api/auth/login", async (req, res) => {
+  try {
+    const name = String(req.body?.userId || "").trim();
+    const password = String(req.body?.password || "");
+    const role = String(req.body?.role || "").trim().slice(0, 50);
+    if (!name) return res.status(400).json({ error: "Username or display name is required." });
+    if (name.length > 50) return res.status(400).json({ error: "Names can be at most 50 characters." });
+
+    const accountKey = `acct:${userKey(name)}`;
+    const ipKey = `ip:${req.ip}`;
+    if (tooManyFailures(accountKey, 10) || tooManyFailures(ipKey, 30)) {
+      return res.status(429).json({ error: "Too many failed sign-ins. Wait 15 minutes and try again." });
+    }
+
+    const existing = await readUser(name);
+    if (existing?.passwordHash) {
+      if (!(await verifyPassword(password, existing.passwordHash))) {
+        recordFailure(accountKey);
+        recordFailure(ipKey);
+        return res.status(401).json({ error: "Wrong name or password." });
+      }
+    }
+
+    // Read-modify-write so we never wipe an existing password hash.
+    const now = new Date().toISOString();
+    const user = {
+      ...(existing || {}),
+      id: userKey(name),
+      userId: existing?.userId || name, // keep the original spelling, e.g. "Briana" not "briana"
+      role: role || existing?.role || "Member",
+      lastSeen: now,
+    };
+    await usersContainer.items.upsert(user);
+
+    const token = await createSession(user);
+    res.json({ token, userId: user.userId, role: user.role, loggedInAt: now, needsPassword: !user.passwordHash });
+  } catch (err) {
+    console.error("POST /api/auth/login error:", err.message);
+    res.status(500).json({ error: "Sign-in failed. Try again." });
+  }
+});
+
+app.get("/api/auth/me", async (req, res) => {
+  const user = await readUser(req.user.userId);
+  res.json({ userId: req.user.userId, role: user?.role || req.user.role, needsPassword: !user?.passwordHash });
+});
+
+// Body: { newPassword, currentPassword (required once a password exists) }
+app.post("/api/auth/password", async (req, res) => {
+  try {
+    const newPassword = String(req.body?.newPassword || "");
+    const currentPassword = String(req.body?.currentPassword || "");
+    if (newPassword.length < PASSWORD_MIN) {
+      return res.status(400).json({ error: `Use at least ${PASSWORD_MIN} characters.` });
+    }
+    if (newPassword.length > PASSWORD_MAX) {
+      return res.status(400).json({ error: `Use at most ${PASSWORD_MAX} characters.` });
+    }
+    const user = await readUser(req.user.userId);
+    if (!user) return res.status(404).json({ error: "Account not found." });
+    if (user.passwordHash && !(await verifyPassword(currentPassword, user.passwordHash))) {
+      return res.status(401).json({ error: "Your current password is wrong." });
+    }
+    await usersContainer.items.upsert({
+      ...user,
+      passwordHash: await hashPassword(newPassword),
+      passwordSetAt: new Date().toISOString(),
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error("POST /api/auth/password error:", err.message);
+    res.status(500).json({ error: "Couldn't save your password. Try again." });
+  }
+});
+
+app.post("/api/auth/logout", async (req, res) => {
+  const match = /^Bearer ([a-f0-9]{64})$/.exec(req.get("authorization") || "");
+  if (match) {
+    const id = sha256(match[1]);
+    sessionCache.delete(id);
+    await (await sessions()).item(id, id).delete().catch(() => {});
+  }
+  res.status(204).end();
 });
 
 app.get("/api/users", async (req, res) => {
@@ -631,6 +816,11 @@ app.delete("/api/channels/:id", async (req, res) => {
 app.get("/api/messages", async (req, res) => {
   try {
     const channelId = (req.query.channelId || "general").trim() || "general";
+    // DMs are only readable by their members.
+    const { resource: channel } = await channelsContainer.item(channelId, channelId).read().catch(() => ({}));
+    if (channel?.kind === "dm" && !(channel.members || []).map(userKey).includes(userKey(req.user.userId))) {
+      return res.status(403).json({ error: "You're not in this conversation." });
+    }
     const querySpec = {
       query:
         "SELECT * FROM c WHERE (IS_DEFINED(c.channelId) ? c.channelId : 'general') = @channelId ORDER BY c.createdAt DESC",
@@ -652,9 +842,14 @@ app.get("/api/messages", async (req, res) => {
 
 app.post("/api/messages", upload.single("file"), async (req, res) => {
   try {
-    const userId = (req.body.userId || "Anonymous").trim() || "Anonymous";
+    // multer replaces req.body, so take the sender from the session, not the form.
+    const userId = req.user.userId;
     const text = (req.body.text || "").trim();
     const channelId = (req.body.channelId || "general").trim() || "general";
+    const { resource: channel } = await channelsContainer.item(channelId, channelId).read().catch(() => ({}));
+    if (channel?.kind === "dm" && !(channel.members || []).map(userKey).includes(userKey(userId))) {
+      return res.status(403).json({ error: "You're not in this conversation." });
+    }
 
     if (!text && !req.file) {
       return res.status(400).json({ error: "Please include a message or a file." });
