@@ -7,9 +7,11 @@ const { blobContainerClient, getReadSasUrl } = require("../blob");
 const DEFAULT_CHANNEL = "general";
 
 function getContainer() {
-  const connStr = process.env.COSMOS_CONNECTION_STRING;
+  // The Function App's Cosmos setting is named CosmosDBConnection (shared with the
+  // counter functions); COSMOS_CONNECTION_STRING is what the container API uses.
+  const connStr = process.env.COSMOS_CONNECTION_STRING || process.env.CosmosDBConnection;
   if (!connStr) {
-    throw new Error("Missing COSMOS_CONNECTION_STRING environment variable.");
+    throw new Error("Missing CosmosDBConnection (or COSMOS_CONNECTION_STRING) app setting.");
   }
   const client = new CosmosClient(connStr);
   const database = client.database("CommunicationAppDb");
